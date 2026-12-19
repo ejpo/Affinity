@@ -1,7 +1,7 @@
 //! Small Win32 helpers: hide the GPUI window for tray behaviour, the
 //! single-instance guard, and elevation (administrator) support.
 
-use std::time::{Duration, Instant};
+use std::path::Path;
 
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -20,20 +20,15 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, SetEvent, WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, SetEvent, WaitForSingleObject,
 };
-use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, IsIconic, IsWindowVisible, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-    ShowWindow,
+    ASFW_ANY, AllowSetForegroundWindow, IsIconic, IsWindowVisible, SW_HIDE, SW_SHOW, ShowWindow,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 pub const WINDOW_TITLE: &str = "Affinity";
-
-/// Passed to the elevated copy started by "Restart as administrator": wait
-/// for this (exiting) instance to let go of the single-instance event.
-pub const REPLACE_ARG: &str = "--replace";
 
 /// Raw HWND, stored as an integer so it can live in plain app state.
 #[derive(Clone, Copy, Debug)]
@@ -235,27 +230,66 @@ impl Drop for Com {
     }
 }
 
-/// Start this exe again as administrator, showing the UAC prompt. Blocks
-/// until the prompt is answered. `Ok(false)` if the user said no.
-pub fn relaunch_elevated(args: &str) -> Result<bool, String> {
+/// Run `exe` as administrator, showing the UAC prompt, and wait for it to
+/// finish. `Ok(None)` if the user said no at the prompt, otherwise the exit
+/// code. Blocks, so call it off the UI thread.
+pub fn run_elevated(exe: &Path, args: &[String]) -> Result<Option<u32>, String> {
     let _com = Com::init();
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let file = HSTRING::from(exe.as_os_str());
-    let params = HSTRING::from(args);
+    let params = HSTRING::from(args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" "));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
         lpVerb: w!("runas"),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
+        nShow: SW_HIDE.0,
         ..Default::default()
     };
     match unsafe { ShellExecuteExW(&mut info) } {
-        Ok(()) => Ok(true),
-        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(false),
-        Err(e) => Err(e.message()),
+        Ok(()) => {}
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+        Err(e) => return Err(e.message()),
     }
+    if info.hProcess.is_invalid() {
+        return Err("Windows didn't start it".into());
+    }
+    unsafe {
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 0u32;
+        let read = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+        read.map_err(|e| e.message())?;
+        Ok(Some(code))
+    }
+}
+
+/// Quote one argument the way the C runtime (and Rust's `std::env::args`)
+/// splits a command line.
+fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from('"');
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            c => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
 }
 
 // ---------- single instance ----------
@@ -328,32 +362,39 @@ mod tests {
     fn reads_user_sid() {
         assert!(user_sid().is_some_and(|s| s.starts_with("S-1-5-")));
     }
+
+    /// Quoted arguments survive Windows' own command-line splitting.
+    #[test]
+    fn quoted_args_round_trip() {
+        use windows::Win32::UI::Shell::CommandLineToArgvW;
+        let args = [
+            "set-rules",
+            r"C:\Program Files\Game\game.exe|0x3|High",
+            r"C:\x.exe|0x1|-",
+            "",
+            r"ends\",
+            r#"has "quotes" and \" backslash"#,
+        ];
+        let line = std::iter::once("exe".to_string()).chain(args.iter().map(|a| quote_arg(a))).collect::<Vec<_>>().join(" ");
+        let mut n = 0;
+        let parsed = unsafe { CommandLineToArgvW(&HSTRING::from(line), &mut n) };
+        let parsed: Vec<String> = (1..n as usize).map(|i| unsafe { (*parsed.add(i)).to_string().unwrap() }).collect();
+        assert_eq!(parsed, args);
+    }
 }
 
-/// `replace`: we were started by "Restart as administrator" and the old
-/// instance is exiting, so wait (briefly) for it instead of signalling it.
-pub fn claim_single_instance(replace: bool) -> Instance {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        // Intentionally never closed: it lives as long as the process.
-        let Ok((event, existed)) = create_show_event() else {
-            return Instance::AlreadyRunning;
-        };
-        if !existed {
-            return Instance::First(ShowSignal(event));
-        }
-        if replace && Instant::now() < deadline {
-            unsafe {
-                let _ = CloseHandle(event);
-            }
-            std::thread::sleep(Duration::from_millis(150));
-            continue;
-        }
-        unsafe {
-            // Let the running instance take the foreground, then wake it.
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-            let _ = SetEvent(event);
-        }
+pub fn claim_single_instance() -> Instance {
+    // Intentionally never closed: it lives as long as the process.
+    let Ok((event, existed)) = create_show_event() else {
         return Instance::AlreadyRunning;
+    };
+    if !existed {
+        return Instance::First(ShowSignal(event));
     }
+    unsafe {
+        // Let the running instance take the foreground, then wake it.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = SetEvent(event);
+    }
+    Instance::AlreadyRunning
 }

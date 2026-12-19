@@ -3,12 +3,12 @@
 mod about;
 mod config;
 mod proc;
-mod task;
 mod tray;
 mod win;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
@@ -17,8 +17,9 @@ use gpui::{
     WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size, uniform_list,
 };
 
+use affinity_helper as sys;
 use about::AboutTab;
-use config::{Autostart, Config, Rule};
+use config::{Config, Rule};
 use proc::{ApplyError, Priority, ProcInfo, format_mask};
 use tray::{RuleLine, Tray, TrayCmd};
 use win::Hwnd;
@@ -45,6 +46,7 @@ const TEXT: u32 = 0xe8e9eb;
 const MUTED: u32 = 0x8e939b;
 const ERROR: u32 = 0xff7373;
 const OK: u32 = 0x5fd38d;
+const WARN: u32 = 0xe0b25c;
 const ADMIN_BG: u32 = 0x4a3a1a;
 const ADMIN_TEXT: u32 = 0xffc861;
 
@@ -66,6 +68,10 @@ struct AffinityApp {
     selected: Option<(u32, String)>,
     edit_mask: usize,
     edit_priority: Option<Priority>,
+    /// Full exe path of the selected process, if Windows reveals it.
+    selected_path: Option<String>,
+    /// Whether Affinity itself may change the selected process.
+    selected_writable: bool,
 
     config: Config,
     /// PIDs a saved rule has been applied to (or tried: `None` = failed),
@@ -75,7 +81,11 @@ struct AffinityApp {
     failed: HashMap<u32, (String, ApplyError)>,
     /// Running as administrator.
     elevated: bool,
-    autostart: Autostart,
+    autostart: bool,
+    /// The optional system helper, as last read from the registry.
+    helper: sys::HelperState,
+    /// A UAC prompt, or the helper command it started, is in progress.
+    helper_busy: bool,
     status: Option<Status>,
 
     hwnd: Option<Hwnd>,
@@ -94,7 +104,7 @@ impl AffinityApp {
     fn new(show_signal: win::ShowSignal, elevated: bool, cx: &mut Context<Self>) -> Self {
         let system_mask = proc::system_mask();
         let config = Config::load();
-        let autostart = config::autostart_state(config.admin_autostart);
+        let autostart = config::autostart_enabled();
 
         // Tray menu events arrive on the UI thread's message loop; forward
         // them into the app through a channel.
@@ -108,7 +118,7 @@ impl AffinityApp {
                 }
             }
         });
-        let tray = match Tray::new(config.rules_enabled, autostart != Autostart::Off, tx) {
+        let tray = match Tray::new(config.rules_enabled, autostart, tx) {
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("tray icon unavailable: {e}");
@@ -134,11 +144,15 @@ impl AffinityApp {
             selected: None,
             edit_mask: system_mask,
             edit_priority: None,
+            selected_path: None,
+            selected_writable: true,
             config,
             enforced: HashMap::new(),
             failed: HashMap::new(),
             elevated,
             autostart,
+            helper: sys::HelperState::read(),
+            helper_busy: false,
             status: None,
             hwnd: None,
             window: None,
@@ -169,6 +183,7 @@ impl AffinityApp {
 
     /// Take a fresh process snapshot: enforce rules on new PIDs, refilter.
     fn ingest(&mut self, procs: Vec<ProcInfo>, cx: &mut Context<Self>) {
+        self.helper = sys::HelperState::read();
         let live: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
         self.enforced.retain(|pid, _| live.contains(pid));
         self.failed.retain(|pid, _| live.contains(pid));
@@ -262,23 +277,23 @@ impl AffinityApp {
                 if running > 0 {
                     parts.push(format!("{running} running"));
                 }
-                if self.rule_needs_admin(&r.exe) {
-                    parts.push("needs administrator".into());
+                if self.rule_needs_helper(&r.exe) {
+                    parts.push("needs a system rule".into());
                 }
                 RuleLine { exe: r.exe.clone(), label: parts.join("  ·  ") }
             })
             .collect();
-        let (rules_enabled, autostart) = (self.config.rules_enabled, self.autostart != Autostart::Off);
+        let (rules_enabled, autostart) = (self.config.rules_enabled, self.autostart);
         if let Some(tray) = self.tray.as_mut() {
             tray.set_checks(rules_enabled, autostart);
             tray.set_rules(lines);
         }
     }
 
-    /// A running process for this rule was refused access, and running as
-    /// administrator could fix that.
-    fn rule_needs_admin(&self, exe: &str) -> bool {
-        !self.elevated && self.failed.values().any(|(e, err)| err.access_denied && e.eq_ignore_ascii_case(exe))
+    /// A running process for this rule was refused access: it runs as a
+    /// service or as administrator, so only a system rule can change it.
+    fn rule_needs_helper(&self, exe: &str) -> bool {
+        self.failed.values().any(|(e, err)| err.access_denied && e.eq_ignore_ascii_case(exe))
     }
 
     /// The error for this rule's running processes, if any couldn't be changed.
@@ -328,30 +343,109 @@ impl AffinityApp {
         cx.quit();
     }
 
-    /// Start an elevated copy (UAC prompt), then exit so it takes over.
-    fn restart_as_admin(&mut self, cx: &mut Context<Self>) {
-        self.menu_open = false;
+    // ---------- system helper ----------
+    //
+    // Affinity itself never runs elevated. Everything that needs
+    // administrator rights is a helper command run through a UAC prompt:
+    // install, uninstall and set-rules. The UAC prompt's details show the
+    // exact command, including every rule.
+
+    /// The helper exe shipped next to Affinity.exe (installer and portable zip).
+    fn bundled_helper() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?.parent()?.join(sys::HELPER_EXE);
+        exe.exists().then_some(exe)
+    }
+
+    /// Run a helper command through a UAC prompt, off the UI thread, then
+    /// re-read the helper's state and report.
+    fn run_helper(&mut self, exe: PathBuf, args: Vec<String>, done: &'static str, cx: &mut Context<Self>) {
+        if self.helper_busy {
+            return;
+        }
+        self.helper_busy = true;
         self.set_status("Waiting for administrator approval…", false);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            // ShellExecuteEx blocks until the UAC prompt is answered.
-            let result = cx
-                .background_executor()
-                .spawn(async { win::relaunch_elevated(win::REPLACE_ARG) })
-                .await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(true) => this.quit(cx),
-                Ok(false) => {
-                    this.set_status("Restart as administrator was cancelled", false);
-                    cx.notify();
+            let result = cx.background_executor().spawn(async move { win::run_elevated(&exe, &args) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.helper_busy = false;
+                this.helper = sys::HelperState::read();
+                match result {
+                    Ok(None) => this.set_status("Cancelled at the administrator prompt", false),
+                    Ok(Some(0)) => this.set_status(done, false),
+                    Ok(Some(code)) => this.set_status(
+                        format!(
+                            "System helper: {}",
+                            sys::Exit::from_code(code).map_or("failed unexpectedly", sys::Exit::message)
+                        ),
+                        true,
+                    ),
+                    Err(e) => this.set_status(format!("Couldn't start the system helper: {e}"), true),
                 }
-                Err(e) => {
-                    this.set_status(format!("Couldn't restart as administrator: {e}"), true);
-                    cx.notify();
-                }
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    fn toggle_helper(&mut self, cx: &mut Context<Self>) {
+        if self.helper.installed {
+            let exe = Self::bundled_helper().or_else(|| self.helper.exe.as_ref().map(PathBuf::from));
+            let Some(exe) = exe else { return };
+            self.run_helper(exe, vec!["uninstall".into()], "System helper removed, with its system rules", cx);
+        } else {
+            let Some(exe) = Self::bundled_helper() else {
+                self.set_status(
+                    format!(
+                        "{} isn't next to Affinity.exe. The installer and the portable zip include it.",
+                        sys::HELPER_EXE
+                    ),
+                    true,
+                );
+                cx.notify();
+                return;
+            };
+            self.run_helper(exe, vec!["install".into()], "System helper is on. It applies only your system rules.", cx);
+        }
+    }
+
+    /// Replace the system rules (UAC prompt), using the installed helper.
+    fn save_system_rules(&mut self, rules: Vec<sys::SystemRule>, done: &'static str, cx: &mut Context<Self>) {
+        let Some(exe) = self.helper.exe.clone() else {
+            self.set_status("Turn on the system helper first", true);
+            cx.notify();
+            return;
+        };
+        let mut args = vec!["set-rules".to_string()];
+        args.extend(rules.iter().map(sys::SystemRule::to_line));
+        self.run_helper(PathBuf::from(exe), args, done, cx);
+    }
+
+    fn apply_as_system_rule(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.selected_path.clone() else { return };
+        let priority = match self.edit_priority {
+            Some(Priority::Realtime) => {
+                self.set_status("System rules can't use Realtime: it can freeze Windows. Pick High or lower.", true);
+                cx.notify();
+                return;
+            }
+            p => p.and_then(to_system_priority),
+        };
+        let rule = sys::SystemRule { path, affinity: Some(self.edit_mask as u64), priority };
+        if let Err(e) = rule.validate() {
+            self.set_status(format!("Can't save that rule: {e}"), true);
+            cx.notify();
+            return;
+        }
+        let mut rules: Vec<sys::SystemRule> =
+            self.helper.rules.iter().filter(|r| !sys::same_path(&r.path, &rule.path)).cloned().collect();
+        rules.push(rule);
+        self.save_system_rules(rules, "System rule saved. The helper applies it within a few seconds.", cx);
+    }
+
+    fn remove_system_rule(&mut self, path: String, cx: &mut Context<Self>) {
+        let rules = self.helper.rules.iter().filter(|r| !sys::same_path(&r.path, &path)).cloned().collect();
+        self.save_system_rules(rules, "System rule removed", cx);
     }
 
     fn open_about(&mut self, cx: &mut Context<Self>) {
@@ -392,6 +486,8 @@ impl AffinityApp {
             .or(rule.and_then(|r| r.affinity.map(|m| m as usize)))
             .unwrap_or(self.system_mask);
         self.edit_priority = p.priority.or(rule.and_then(|r| r.priority));
+        self.selected_path = proc::image_path(p.pid);
+        self.selected_writable = proc::can_change(p.pid);
         self.status = None;
         cx.notify();
     }
@@ -466,24 +562,16 @@ impl AffinityApp {
     }
 
     fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
-        let want = self.autostart == Autostart::Off;
-        match config::set_autostart(want, self.elevated) {
-            Ok(state) => {
-                self.autostart = state;
+        let want = !self.autostart;
+        match config::set_autostart(want) {
+            Ok(()) => {
+                self.autostart = want;
                 self.set_status(
-                    match state {
-                        Autostart::Admin => "Will start in the tray with Windows, as administrator",
-                        Autostart::User => "Will start in the tray with Windows",
-                        Autostart::Off => "Removed from startup",
-                    },
+                    if want { "Will start in the tray with Windows" } else { "Removed from startup" },
                     false,
                 );
             }
             Err(e) => self.set_status(format!("Startup setting failed: {e}"), true),
-        }
-        self.config.admin_autostart = self.autostart == Autostart::Admin;
-        if let Err(e) = self.config.save() {
-            self.set_status(format!("Couldn't save setting: {e}"), true);
         }
         self.sync_tray();
         cx.notify();
@@ -646,8 +734,8 @@ impl AffinityApp {
             })
             .child(checkbox(
                 "autostart",
-                if self.autostart == Autostart::Admin { "Start with Windows (as admin)" } else { "Start with Windows" },
-                self.autostart != Autostart::Off,
+                "Start with Windows",
+                self.autostart,
                 cx.listener(|this, _, _, cx| this.toggle_autostart(cx)),
             ))
             .child(
@@ -711,12 +799,6 @@ impl AffinityApp {
                 item("menu-hide", "Hide to tray", "")
                     .on_click(cx.listener(|this, _, _, cx| this.hide_to_tray(cx))),
             )
-            .when(!self.elevated, |menu| {
-                menu.child(
-                    item("menu-admin", "Restart as administrator", "UAC")
-                        .on_click(cx.listener(|this, _, _, cx| this.restart_as_admin(cx))),
-                )
-            })
             .child(div().my_1().h(px(1.)).bg(rgb(BORDER)))
             .child(
                 item("menu-quit", "Quit", "Stops rules")
@@ -924,11 +1006,11 @@ impl AffinityApp {
                         d.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(0xe0b25c))
+                                .text_color(rgb(WARN))
                                 .child("Realtime needs admin rights; otherwise Windows uses High. It can starve the system."),
                         )
                     })
-                    .child(
+                    .child(if self.selected_writable {
                         div()
                             .flex()
                             .gap_2()
@@ -937,8 +1019,10 @@ impl AffinityApp {
                             })))
                             .child(button("remember", "Apply & remember", false, cx.listener(|this, _, _, cx| {
                                 this.apply_selected(true, cx)
-                            }))),
-                    )
+                            })))
+                    } else {
+                        self.render_system_rule_offer(cx)
+                    })
             }
         };
 
@@ -952,7 +1036,134 @@ impl AffinityApp {
             None => panel,
         };
 
-        panel.child(self.render_rules(cx))
+        panel.child(self.render_rules(cx)).child(self.render_system_rules(cx))
+    }
+
+    /// In place of Apply, for a process Affinity can't change itself.
+    fn render_system_rule_offer(&self, cx: &mut Context<Self>) -> Div {
+        let note = |text: String| div().text_xs().text_color(rgb(MUTED)).child(text);
+        let denied = self.selected_path.as_deref().and_then(sys::denied_reason);
+        let col = div().flex().flex_col().gap_2().child(
+            div()
+                .text_xs()
+                .text_color(rgb(WARN))
+                .child("Affinity can't change this process itself: it runs as a service or as administrator."),
+        );
+        match (&self.selected_path, denied) {
+            (None, _) => col.child(note("Windows won't say where its program file is, so it can't have a system rule.".into())),
+            (Some(_), Some(reason)) => col.child(note(format!("No system rule allowed: {reason}."))),
+            (Some(_), None) if !self.helper.installed => {
+                col.child(note("Turn on the system helper (under System rules, below) to manage it with a system rule.".into()))
+            }
+            (Some(path), None) => col
+                .child(button("system-rule", "Apply as system rule", true, cx.listener(|this, _, _, cx| {
+                    this.apply_as_system_rule(cx)
+                })))
+                .child(note(format!(
+                    "Asks for administrator approval. The helper then applies it now and whenever {path} starts."
+                ))),
+        }
+    }
+
+    fn render_system_rules(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let note = |text: String, color: u32| div().text_xs().text_color(rgb(color)).child(text);
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!("SYSTEM RULES ({})", self.helper.rules.len())),
+            )
+            .child(checkbox(
+                "helper-enabled",
+                "System helper",
+                self.helper.installed,
+                cx.listener(|this, _, _, cx| this.toggle_helper(cx)),
+            ));
+
+        let body = if !self.helper.installed {
+            div().child(note(
+                "Optional, for services such as audiodg.exe that Affinity can't change itself. The helper runs \
+                 as SYSTEM and applies only the system rules you approve here, each with an administrator prompt."
+                    .into(),
+                MUTED,
+            ))
+        } else {
+            let version = self.helper.version.clone().unwrap_or_else(|| "?".into());
+            let state = if self.helper_busy {
+                note("Waiting for administrator approval…".into(), MUTED)
+            } else if self.helper.running {
+                note(format!("Helper running as SYSTEM · v{version}"), OK)
+            } else {
+                note("Helper installed but not running. It starts with Windows.".into(), WARN)
+            };
+            let mut col = div().flex().flex_col().gap_1().child(state);
+            if self.helper.version.as_deref() != Some(sys::VERSION) {
+                col = col.child(note(
+                    format!("The helper is v{version} and Affinity is v{}: turn the helper off and on to update it.", sys::VERSION),
+                    WARN,
+                ));
+            }
+            if self.helper.rules.is_empty() {
+                col = col.child(note(
+                    "Select a service in the list, then use “Apply as system rule”.".into(),
+                    MUTED,
+                ));
+            }
+            col.children(self.helper.rules.iter().map(|r| {
+                let path = r.path.clone();
+                let summary = [
+                    r.affinity.map(|m| format!("Cores {}", format_mask(m as usize, self.system_mask))),
+                    r.priority.map(|p| from_system_priority(p).label().to_string()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+                let (text, color) = match self.helper.status_for(&r.path) {
+                    Some(s) => match s.state {
+                        sys::State::Applied => (format!("Applied ({} running)", s.detail), OK),
+                        sys::State::Waiting => ("Not running".to_string(), MUTED),
+                        sys::State::Skipped => (format!("Left alone: {}", s.detail), WARN),
+                        sys::State::Failed => (format!("Couldn't apply: {}", s.detail), ERROR),
+                    },
+                    None => ("Not checked yet".to_string(), MUTED),
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(SURFACE))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().text_color(rgb(TEXT)).truncate().child(r.exe_name().to_string()))
+                            .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(summary))
+                            .child(div().text_xs().text_color(rgb(color)).truncate().child(text)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("rm-sys-{}", r.path)))
+                            .px_2()
+                            .rounded_sm()
+                            .text_color(rgb(MUTED))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(ERROR)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove_system_rule(path.clone(), cx)))
+                            .child("✕"),
+                    )
+            }))
+        };
+        div().flex().flex_col().gap_2().child(header).child(body)
     }
 
     fn render_rules(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -972,8 +1183,8 @@ impl AffinityApp {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · ");
-                let problem = if self.rule_needs_admin(&r.exe) {
-                    Some("Needs administrator (see ☰ menu)".to_string())
+                let problem = if self.rule_needs_helper(&r.exe) {
+                    Some("Can't change it directly: make it a system rule".to_string())
                 } else {
                     self.rule_error(&r.exe).map(|e| format!("Couldn't apply: {e}"))
                 };
@@ -1154,6 +1365,28 @@ impl Render for AffinityApp {
     }
 }
 
+/// System rules have no Realtime (see `affinity_helper::Priority`).
+fn to_system_priority(p: Priority) -> Option<sys::Priority> {
+    Some(match p {
+        Priority::Idle => sys::Priority::Idle,
+        Priority::BelowNormal => sys::Priority::BelowNormal,
+        Priority::Normal => sys::Priority::Normal,
+        Priority::AboveNormal => sys::Priority::AboveNormal,
+        Priority::High => sys::Priority::High,
+        Priority::Realtime => return None,
+    })
+}
+
+fn from_system_priority(p: sys::Priority) -> Priority {
+    match p {
+        sys::Priority::Idle => Priority::Idle,
+        sys::Priority::BelowNormal => Priority::BelowNormal,
+        sys::Priority::Normal => Priority::Normal,
+        sys::Priority::AboveNormal => Priority::AboveNormal,
+        sys::Priority::High => Priority::High,
+    }
+}
+
 // ---------- small widgets ----------
 
 fn section(title: String, body: impl IntoElement) -> Div {
@@ -1246,16 +1479,16 @@ fn checkbox(
 }
 
 fn main() {
-    // Least privilege: keep only what changing priorities needs. Matters most
-    // when elevated, where the token carries SeDebugPrivilege and friends.
+    // Least privilege: keep only what changing priorities needs. Matters if
+    // someone runs Affinity as administrator, where the token carries
+    // SeDebugPrivilege and friends. (Services are the helper's job.)
     if let Err(e) = win::drop_unneeded_privileges() {
         eprintln!("couldn't drop privileges: {e}");
     }
     let elevated = win::is_elevated();
 
     // A second launch just asks the running instance to show its window.
-    let replace = std::env::args().any(|a| a == win::REPLACE_ARG);
-    let win::Instance::First(show_signal) = win::claim_single_instance(replace) else {
+    let win::Instance::First(show_signal) = win::claim_single_instance() else {
         return;
     };
     // Launched at login: start hidden in the tray.

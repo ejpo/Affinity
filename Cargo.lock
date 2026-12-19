@@ -78,9 +78,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "affinity_tool"
-version = "0.1.0"
+name = "affinity-helper"
+version = "0.2.0"
 dependencies = [
+ "embed-resource",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "affinity_tool"
+version = "0.2.0"
+dependencies = [
+ "affinity-helper",
  "async-channel",
  "embed-resource",
  "gpui",

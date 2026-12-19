@@ -1,13 +1,23 @@
+[workspace]
+members = [".", "helper"]
+# Separate tool with its own workspace.
+exclude = ["tools/icongen"]
+
+[workspace.package]
+version = "0.2.0"
+authors = ["Ethan O'Donnell"]
+
 [package]
 name = "affinity_tool"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "Set CPU affinity and priority for Windows processes, with saved rules."
 license = "MIT"
-authors = ["Ethan O'Donnell"]
+authors.workspace = true
 publish = false
 
 [dependencies]
+affinity-helper = { path = "helper" }
 async-channel = "2"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"

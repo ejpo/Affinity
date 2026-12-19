@@ -9,10 +9,11 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess,
     GetPriorityClass, GetProcessAffinityMask, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
-    NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, REALTIME_PRIORITY_CLASS,
-    SetPriorityClass, SetProcessAffinityMask,
+    NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, QueryFullProcessImageNameW,
+    REALTIME_PRIORITY_CLASS, SetPriorityClass, SetProcessAffinityMask,
 };
+use windows::core::PWSTR;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Priority {
@@ -181,6 +182,20 @@ pub fn apply(pid: u32, affinity: Option<usize>, priority: Option<Priority>) -> R
     Ok(())
 }
 
+/// Full path of a process's exe, if Windows will say (needs only query access).
+pub fn image_path(pid: u32) -> Option<String> {
+    let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    unsafe { QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.ok()?;
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// Whether this process may change that process's affinity and priority.
+pub fn can_change(pid: u32) -> bool {
+    open(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION).is_ok()
+}
+
 /// Compact human form of a mask, e.g. "0-3, 8, 10-11".
 pub fn format_mask(mask: usize, system: usize) -> String {
     if mask == system {
@@ -227,5 +242,7 @@ mod tests {
         apply(pid, Some(sys), Some(Priority::Normal)).unwrap();
         assert_eq!(me().affinity, Some(sys));
         assert!(apply(pid, Some(0), None).is_err());
+        assert!(can_change(pid));
+        assert!(image_path(pid).is_some_and(|p| p.to_lowercase().ends_with(".exe")));
     }
 }

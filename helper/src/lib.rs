@@ -1,0 +1,356 @@
+//! Shared by Affinity (the app) and `affinity-helper` (the optional system
+//! helper): the system-rule format, where rules and status are stored, and
+//! the limits every system rule must respect.
+//!
+//! System rules live in `HKLM\SOFTWARE\Affinity`. Only administrators and
+//! SYSTEM can write there (Users can read it, and can't create keys under
+//! `HKLM\SOFTWARE`), so every change to a system rule needs a UAC prompt and
+//! nothing a standard process writes can steer the helper.
+
+pub mod reg;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// File name of the helper exe, next to `Affinity.exe` and once installed.
+pub const HELPER_EXE: &str = "affinity-helper.exe";
+/// Task Scheduler task that runs the helper as SYSTEM.
+pub const TASK_NAME: &str = "Affinity system helper";
+/// Seconds between the helper's passes over the process list.
+pub const PASS_SECS: u64 = 2;
+/// The helper refreshes its heartbeat at least this often...
+pub const HEARTBEAT_SECS: u64 = 30;
+/// ...and the app reports it as not running once it is this old.
+pub const STALE_SECS: u64 = 90;
+
+/// Priority classes a system rule may set. There is deliberately no
+/// Realtime: a service at Realtime can starve the whole machine, including
+/// the input needed to undo it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    Idle,
+    BelowNormal,
+    Normal,
+    AboveNormal,
+    High,
+}
+
+impl Priority {
+    pub const ALL: [Priority; 5] =
+        [Priority::Idle, Priority::BelowNormal, Priority::Normal, Priority::AboveNormal, Priority::High];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Priority::Idle => "Idle",
+            Priority::BelowNormal => "BelowNormal",
+            Priority::Normal => "Normal",
+            Priority::AboveNormal => "AboveNormal",
+            Priority::High => "High",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Priority::ALL.into_iter().find(|p| p.as_str().eq_ignore_ascii_case(s))
+    }
+}
+
+/// Processes no system rule may touch, by exe name. Changing them can hang
+/// or destabilise Windows; Windows also protects most of them anyway.
+pub const DENIED_EXES: &[&str] = &[
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "lsass.exe",
+    "lsaiso.exe",
+    "dwm.exe",
+    "fontdrvhost.exe",
+    "logonui.exe",
+    HELPER_EXE,
+];
+
+/// Why a system rule may not target this exe, if it may not.
+pub fn denied_reason(path: &str) -> Option<String> {
+    let name = file_name(path);
+    DENIED_EXES
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(name))
+        .then(|| format!("{name} is a core Windows process; changing it can make Windows unstable"))
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('\\').next().unwrap_or(path)
+}
+
+/// Case-insensitive comparison of two Windows paths.
+pub fn same_path(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.to_lowercase() == b.to_lowercase()
+}
+
+/// A rule the helper applies, matched by the exe's full path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemRule {
+    pub path: String,
+    pub affinity: Option<u64>,
+    pub priority: Option<Priority>,
+}
+
+impl SystemRule {
+    pub fn exe_name(&self) -> &str {
+        file_name(&self.path)
+    }
+
+    /// Stored form, e.g. `C:\Windows\System32\audiodg.exe|0x1|-`, where `-`
+    /// means "leave as it is".
+    pub fn to_line(&self) -> String {
+        let affinity = self.affinity.map_or("-".to_string(), |m| format!("{m:#x}"));
+        let priority = self.priority.map_or("-", Priority::as_str);
+        format!("{}|{affinity}|{priority}", self.path)
+    }
+
+    /// Parse and validate the stored form.
+    pub fn parse(line: &str) -> Result<Self, String> {
+        let mut parts = line.split('|');
+        let (Some(path), Some(affinity), Some(priority), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!("not a rule: {line}"));
+        };
+        let affinity = match affinity {
+            "-" => None,
+            hex => Some(
+                u64::from_str_radix(hex.trim_start_matches("0x"), 16)
+                    .map_err(|_| format!("bad CPU mask: {hex}"))?,
+            ),
+        };
+        let priority = match priority {
+            "-" => None,
+            name => Some(Priority::parse(name).ok_or_else(|| format!("not an allowed priority: {name}"))?),
+        };
+        let rule = Self { path: path.to_string(), affinity, priority };
+        rule.validate()?;
+        Ok(rule)
+    }
+
+    /// The limits on what a system rule may do.
+    pub fn validate(&self) -> Result<(), String> {
+        let p = &self.path;
+        let b = p.as_bytes();
+        let drive_path = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+        if !drive_path || p.len() > 1024 {
+            return Err(format!("needs a full path like C:\\Folder\\program.exe: {p}"));
+        }
+        if p.chars().any(|c| c.is_control() || matches!(c, '|' | '"' | '/' | '*' | '?' | '<' | '>')) {
+            return Err(format!("path has characters a path can't have: {p}"));
+        }
+        if p.split('\\').any(|seg| seg == "." || seg == ".." || seg.is_empty()) {
+            return Err(format!("path isn't in its plain form: {p}"));
+        }
+        if !p.to_lowercase().ends_with(".exe") {
+            return Err(format!("not an .exe: {p}"));
+        }
+        if let Some(reason) = denied_reason(p) {
+            return Err(reason);
+        }
+        if self.affinity == Some(0) {
+            return Err("pick at least one CPU core".into());
+        }
+        if self.affinity.is_none() && self.priority.is_none() {
+            return Err("the rule doesn't change anything".into());
+        }
+        Ok(())
+    }
+}
+
+/// What the helper last did for a rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// No matching process is running.
+    Waiting,
+    Applied,
+    /// A matching process isn't one the helper handles (see `detail`).
+    Skipped,
+    Failed,
+}
+
+impl State {
+    fn as_str(self) -> &'static str {
+        match self {
+            State::Waiting => "waiting",
+            State::Applied => "applied",
+            State::Skipped => "skipped",
+            State::Failed => "failed",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        [State::Waiting, State::Applied, State::Skipped, State::Failed]
+            .into_iter()
+            .find(|st| st.as_str() == s)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleStatus {
+    pub path: String,
+    pub state: State,
+    pub detail: String,
+}
+
+impl RuleStatus {
+    pub fn to_line(&self) -> String {
+        format!("{}|{}|{}", self.path, self.state.as_str(), self.detail)
+    }
+
+    pub fn parse(line: &str) -> Option<Self> {
+        let mut parts = line.splitn(3, '|');
+        Some(Self {
+            path: parts.next()?.to_string(),
+            state: State::parse(parts.next()?)?,
+            detail: parts.next().unwrap_or("").to_string(),
+        })
+    }
+}
+
+/// Exit codes of the helper's install, uninstall and set-rules commands.
+/// The app runs those elevated and reads the code back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    Ok = 0,
+    Usage = 2,
+    NotAdmin = 3,
+    BadRule = 4,
+    UnsafeLocation = 5,
+    Copy = 6,
+    Registry = 7,
+    Task = 8,
+    Privileges = 9,
+}
+
+impl Exit {
+    pub fn from_code(code: u32) -> Option<Self> {
+        [
+            Exit::Ok,
+            Exit::Usage,
+            Exit::NotAdmin,
+            Exit::BadRule,
+            Exit::UnsafeLocation,
+            Exit::Copy,
+            Exit::Registry,
+            Exit::Task,
+            Exit::Privileges,
+        ]
+        .into_iter()
+        .find(|e| *e as u32 == code)
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Exit::Ok => "done",
+            Exit::Usage => "the helper didn't understand the request (version mismatch?)",
+            Exit::NotAdmin => "the helper needs administrator rights for this",
+            Exit::BadRule => "a rule was rejected by the helper's safety limits",
+            Exit::UnsafeLocation => "the helper's install folder can be changed by non-administrators, so it refused to install there",
+            Exit::Copy => "couldn't copy the helper into Program Files",
+            Exit::Registry => "couldn't write the helper's settings to the registry",
+            Exit::Task => "couldn't set up the helper's Task Scheduler task",
+            Exit::Privileges => "couldn't reduce the helper's privileges, so it stopped",
+        }
+    }
+}
+
+/// The helper as the app sees it, read from the registry (no admin needed).
+#[derive(Clone, Debug, Default)]
+pub struct HelperState {
+    /// Set up (the registry key exists with an install path).
+    pub installed: bool,
+    /// Its heartbeat is recent.
+    pub running: bool,
+    pub version: Option<String>,
+    /// Full path of the installed helper exe.
+    pub exe: Option<String>,
+    pub rules: Vec<SystemRule>,
+    pub status: Vec<RuleStatus>,
+}
+
+impl HelperState {
+    pub fn read() -> Self {
+        let exe = reg::read_string(reg::VALUE_EXE);
+        let heartbeat = reg::read_qword(reg::VALUE_HEARTBEAT).unwrap_or(0);
+        let age_secs = reg::now_filetime().saturating_sub(heartbeat) / 10_000_000;
+        Self {
+            installed: exe.is_some(),
+            running: heartbeat != 0 && age_secs <= STALE_SECS,
+            version: reg::read_string(reg::VALUE_VERSION),
+            exe,
+            rules: reg::read_multi(reg::VALUE_RULES)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|l| SystemRule::parse(l).ok())
+                .collect(),
+            status: reg::read_multi(reg::VALUE_STATUS)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|l| RuleStatus::parse(l))
+                .collect(),
+        }
+    }
+
+    pub fn status_for(&self, path: &str) -> Option<&RuleStatus> {
+        self.status.iter().find(|s| same_path(&s.path, path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(path: &str, affinity: Option<u64>, priority: Option<Priority>) -> SystemRule {
+        SystemRule { path: path.into(), affinity, priority }
+    }
+
+    #[test]
+    fn rules_round_trip() {
+        let r = rule(r"C:\Windows\System32\audiodg.exe", Some(0b10), None);
+        assert_eq!(r.to_line(), r"C:\Windows\System32\audiodg.exe|0x2|-");
+        assert_eq!(SystemRule::parse(&r.to_line()).unwrap(), r);
+        let r = rule(r"C:\Program Files\Game\game.exe", None, Some(Priority::High));
+        assert_eq!(SystemRule::parse(&r.to_line()).unwrap(), r);
+    }
+
+    #[test]
+    fn rejects_unsafe_rules() {
+        let bad = [
+            r"C:\Windows\System32\csrss.exe|0x1|-",
+            r"C:\Windows\System32\LSASS.EXE|-|High",
+            r"C:\Program Files\Affinity\affinity-helper.exe|0x1|-",
+            r"audiodg.exe|0x1|-",
+            r"\\server\share\x.exe|0x1|-",
+            r"C:\Windows\..\x.exe|0x1|-",
+            r"C:\x.exe|0x1|Realtime",
+            r"C:\x.exe|0x0|-",
+            r"C:\x.exe|-|-",
+            r"C:\x.dll|0x1|-",
+            r"C:\x.exe|0x1",
+            r"C:\x.exe|0x1|-|extra",
+        ];
+        for line in bad {
+            assert!(SystemRule::parse(line).is_err(), "accepted: {line}");
+        }
+        assert!(SystemRule::parse(r"C:\x.exe|0x1|-").is_ok());
+    }
+
+    #[test]
+    fn status_round_trip_keeps_pipes_in_detail() {
+        let s = RuleStatus { path: r"C:\a.exe".into(), state: State::Failed, detail: "a | b".into() };
+        assert_eq!(RuleStatus::parse(&s.to_line()).unwrap(), s);
+    }
+
+    #[test]
+    fn exit_codes_round_trip() {
+        for code in 0..20 {
+            if let Some(e) = Exit::from_code(code) {
+                assert_eq!(e as u32, code);
+            }
+        }
+    }
+}

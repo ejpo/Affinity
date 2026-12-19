@@ -34,19 +34,39 @@
   - **Saved rules:** every rule with its cores, priority and how many matching processes are running. Click one to open the window filtered to that program.
   - **Start with Windows**
   - **Quit**
-- **Start with Windows** adds an entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. It needs no admin rights. Launched that way, Affinity starts hidden in the tray, **without** administrator rights.
-- **Start with Windows as administrator:** tick the box while Affinity runs as administrator and it creates a Task Scheduler logon task ("Affinity startup (*your user*)") set to run with highest privileges instead. Windows then starts it elevated at logon with no UAC prompt, so rules for service processes such as `audiodg.exe` keep working after a reboot. The checkbox reads "Start with Windows (as admin)". Turning it off again needs administrator rights too.
-- **Single instance:** launching the exe again brings up the copy that's already running instead of starting a second one, including when that copy runs as administrator.
+- **Start with Windows** adds an entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. It needs no admin rights. Launched that way, Affinity starts hidden in the tray, as a standard (unelevated) program.
+- **Single instance:** launching the exe again brings up the copy that's already running instead of starting a second one.
 
-### Administrator rights and least privilege
-- Some processes, such as `audiodg.exe` (run by LOCAL SERVICE) and other services, only accept changes from an administrator. A rule that hits one shows **Needs administrator** in the window and the tray menu.
-- **☰ → Restart as administrator** relaunches Affinity elevated (UAC prompt). An **Administrator** badge in the toolbar shows when it runs that way.
-- At startup Affinity permanently removes every privilege from its own token except the two it can use: `SeIncreaseBasePriorityPrivilege` (Realtime priority) and `SeChangeNotifyPrivilege` (required by Windows). Even elevated, it doesn't hold `SeDebugPrivilege`, `SeTakeOwnershipPrivilege`, `SeLoadDriverPrivilege` and the rest, so they can't be misused through it. *About Affinity* lists the privileges it holds.
-- It only ever opens other processes for "set information" and "query limited information": enough to change affinity and priority, but never to read or write their memory.
+### System helper (optional, off by default)
+Services such as `audiodg.exe` (the Windows audio engine, run by LOCAL SERVICE) refuse changes from other programs, even ones run as administrator. Windows only lets a process with `SeDebugPrivilege` change them. Affinity itself never runs elevated, so for those processes there's an optional helper:
 
+- **Turning it on:** tick **System helper** under *System rules*. A UAC prompt asks for administrator approval. On approval:
+  - `affinity-helper.exe` is copied into `C:\Program Files\Affinity`;
+  - a Task Scheduler task, *Affinity system helper*, is registered to run it as SYSTEM from boot.
+- **Using it:** select a process Affinity can't change and press **Apply as system rule**. Each new or removed system rule asks for administrator approval; the prompt's details show the exact rule. The helper applies it within a few seconds, and again every time that program starts, before anyone logs on.
+- **Turning it off:** untick the box (one more UAC prompt). This removes the task, the system rules and the copied exe.
+- **Status:** the *System rules* list shows whether the helper is running, and for each rule whether it was applied, is waiting for the program to start, or failed and why.
+
+How it's kept small and hard to misuse:
+- **A separate, tiny program.** The helper is a ~370 KB exe with no user interface and no third-party code beyond Microsoft's `windows` crate. The GPUI app is never elevated.
+- **Fewest privileges.** Before doing anything else, it permanently removes every privilege except two: `SeDebugPrivilege`, which it switches on only for the single call that opens a target process and off again straight after, and `SeChangeNotifyPrivilege`, which Windows requires. If either step fails, it exits. Task Scheduler can't restrict a SYSTEM task's privileges itself; it only allows that for LOCAL SERVICE and NETWORK SERVICE tasks.
+- **Limited access to targets.** Opened processes only ever get the right to set and query affinity and priority, never to read or write memory, inject code or start threads.
+- **Input only administrators can change.** Rules live in `HKLM\SOFTWARE\Affinity`, which standard users can read but not write. Nothing a standard program writes (`%APPDATA%`, files, the clipboard) can steer the helper, and there's no pipe or socket to talk to it.
+- **Where it may act:**
+  - Rules match a program's **full path**, not just its name.
+  - The helper only acts on processes running at **high or system integrity** (services and programs run as administrator). A standard user can't start such a process, so they can't get the helper to act on a program of their choosing. Standard processes are left to Affinity's own rules.
+- **Built-in limits:**
+  - **No Realtime priority:** it can freeze Windows.
+  - **At least one CPU core.**
+  - **Never touches core Windows processes:** `csrss`, `lsass`, `wininit`, `winlogon`, `services`, `smss`, `dwm` and similar, nor the helper itself.
+  - **Protected processes:** Windows blocks protected processes (PPL, such as Defender) anyway.
+- **Install location checks.** It installs only into Program Files, found through Windows' known-folder API rather than environment variables. It refuses to register the task if anyone but SYSTEM, Administrators or TrustedInstaller could change the exe, its folder or Program Files itself.
+- **DLL hijacking blocked.** Its DLL imports resolve from System32 only (`/DEPENDENTLOADFLAG`, plus `SetDefaultDllDirectories`), so DLLs placed next to it are never loaded.
+
+Affinity itself also removes every privilege except `SeIncreaseBasePriorityPrivilege` (Realtime priority) and `SeChangeNotifyPrivilege` at startup. That matters if someone runs it as administrator anyway. *About Affinity* lists the privileges it holds.
 
 ### Window
-- **☰ menu** with *About Affinity*, *Hide to tray*, *Restart as administrator* (when not elevated) and *Quit*.
+- **☰ menu** with *About Affinity*, *Hide to tray* and *Quit*.
 - **About panel** showing the version, author, license, the Rust compiler and target it was built with, the GPUI version, and the full license texts of all 269 third-party crates compiled into the app.
 
 ## Memory and CPU footprint
@@ -58,7 +78,7 @@ Measured on the release build (Windows 11, Ryzen 7 7800X3D, 16 logical cores, ab
 | Window open | ~79 MB | ~93 MB | ~1.3% of one core |
 | Hidden in tray | ~78 MB | ~92 MB | ~0.6% of one core |
 
-- **Executable size:** 8.8 MB, a single self-contained `.exe` with no runtime or installer.
+- **Executable size:** 9.0 MB for `Affinity.exe`, self-contained (the C runtime is linked in, so no Visual C++ runtime is needed). The optional system helper is a separate 0.4 MB exe that uses no measurable CPU between its 2-second checks.
 - **Where the memory goes:** most of it is GPUI's GPU renderer (Direct3D 11 and DirectComposition surfaces) and its text system. The process logic itself is small: a process snapshot is a few hundred short entries.
 - **Where the CPU goes:** the 2-second process poll (one Toolhelp snapshot plus a priority and affinity query per process) runs on a background thread. When the window is hidden it doesn't repaint.
 - **Variation:** your numbers will differ with GPU driver, display scaling and process count. For comparison, an Electron app typically starts at 150–300 MB.
@@ -67,16 +87,19 @@ Measured on the release build (Windows 11, Ryzen 7 7800X3D, 16 logical cores, ab
 
 - Windows 10 or 11, x64.
 - A GPU with Direct3D 11 support (any GPU from the last decade).
-- Administrator rights only if you want to change system processes or use Realtime priority.
+- Administrator rights only to turn on the system helper and change system rules, or to use Realtime priority.
 
 ## Download
 
-Prebuilt releases are on the [Releases page](https://github.com/ejpo/Affinity/releases): a single `.exe`, or a `.zip` that also contains the license files, with SHA-256 checksums. Nothing needs installing; run the exe.
+Prebuilt releases are on the [Releases page](https://github.com/ejpo/Affinity/releases), with SHA-256 checksums:
 
-The exe isn't code-signed, so the first time you run it Windows SmartScreen may say "Windows protected your PC". Choose **More info → Run anyway**. To check the download first, compare its hash with `SHA256SUMS.txt`:
+- **`Affinity-vX-setup.exe`:** an installer. It puts Affinity in `C:\Program Files\Affinity`, adds a Start menu entry and an uninstaller, and the uninstaller also removes the system helper if it's on. Installing needs administrator rights.
+- **`Affinity-vX-windows-x64-portable.zip`:** nothing to install. Unzip anywhere and run `Affinity.exe`. Keep `affinity-helper.exe` next to it if you want the system helper; turning that on still copies the helper into Program Files, because a SYSTEM task must never run an exe that standard users can replace.
+
+Neither is code-signed, so Windows SmartScreen may say "Windows protected your PC" the first time. Choose **More info → Run anyway**. To check a download first, compare its hash with `SHA256SUMS.txt`:
 
 ```powershell
-(Get-FileHash .\Affinity-v0.1.0-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\Affinity-v0.2.0-setup.exe -Algorithm SHA256).Hash.ToLower()
 ```
 
 ## Building
@@ -84,20 +107,26 @@ The exe isn't code-signed, so the first time you run it Windows SmartScreen may 
 Install Rust (MSVC toolchain) and the Visual Studio C++ build tools with a Windows SDK, then:
 
 ```powershell
-cargo build --release
+cargo build --release --workspace
 ```
 
-The exe is written to `target\release\affinity_tool.exe`. Release builds have no console window.
+This writes `target\release\affinity_tool.exe` (the app) and `target\release\affinity-helper.exe` (the system helper). Both link the C runtime statically (see `.cargo/config.toml`), so they need no Visual C++ runtime. Release builds have no console window.
 
 Run the tests with:
 
 ```powershell
-cargo test
+cargo test --release --workspace
+```
+
+The installer is built with [Inno Setup 6](https://jrsoftware.org/isinfo.php) from [`installer/affinity.iss`](installer/affinity.iss):
+
+```powershell
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.2.0 installer\affinity.iss
 ```
 
 ### CI and releases
 
-GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds and tests every pull request on Windows. Compiler warnings count as errors. `main` is protected: changes land only through a pull request whose **Build and test** check passes.
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds and tests every pull request on Windows, and builds the installer too. Compiler warnings count as errors. Each run keeps its build (both exes and the installer) as a downloadable artifact for 7 days. `main` is protected: changes land only through a pull request whose **Build and test** check passes.
 
 Each push to `main` builds again and publishes a release tagged with the version in `Cargo.toml` (e.g. `v0.1.0`). If that version is already released, the run skips publishing and leaves a notice, so **bump `version` in `Cargo.toml` in the PR that should ship a new release.**
 
@@ -124,11 +153,16 @@ Each push to `main` builds again and publishes a release tagged with the version
 | `src/main.rs` | App state, rule enforcement, the main window UI, text input, ☰ menu |
 | `src/proc.rs` | Win32 process layer: enumerate processes, read and set affinity and priority |
 | `src/config.rs` | Saved rules (`config.json`) and the Start with Windows setting |
-| `src/task.rs` | The elevated Start with Windows logon task (Task Scheduler) |
 | `src/tray.rs` | Tray icon and its context menu |
-| `src/win.rs` | Hide and show the window, single-instance guard, elevation and privilege handling |
+| `src/win.rs` | Hide and show the window, single-instance guard, privileges, running the helper through UAC |
 | `src/about.rs` | About panel and the third-party license parser |
 | `build.rs` | Embeds the icon and records the rustc and GPUI versions for the About panel |
+| `helper/src/lib.rs`, `helper/src/reg.rs` | Shared with the app: system-rule format and limits, registry layout, helper status |
+| `helper/src/main.rs` | The helper's commands: `run`, `install`, `uninstall`, `set-rules` |
+| `helper/src/run.rs` | The helper's enforcement loop |
+| `helper/src/sec.rs` | Privilege removal, the SeDebugPrivilege window, integrity and folder-permission checks |
+| `helper/src/task.rs` | The helper's Task Scheduler task |
+| `installer/affinity.iss` | Inno Setup installer script |
 | `assets/` | Icon sources, resource script, generated third-party licenses |
 | `tools/icongen/` | Standalone SVG-to-ICO renderer, not part of the app |
 | `.github/workflows/ci.yml` | CI build and test for pull requests, and releases from `main` |
@@ -137,7 +171,8 @@ Each push to `main` builds again and publishes a release tagged with the version
 
 - Supports up to 64 logical processors (one processor group).
 - Closing the window doesn't quit the app; use *Quit* from the ☰ menu or the tray.
-- Changing system, service or other users' processes needs Affinity to run as administrator; rules for them show "Needs administrator" otherwise. Protected processes (PPL, such as anti-malware services) can't be changed even then.
+- Services and programs run as administrator can only be changed through the optional system helper; Affinity's own rules for them show "Can't change it directly: make it a system rule". Protected processes (PPL, such as anti-malware services) can't be changed at all.
+- System rules have no Realtime priority, and removing one leaves the process as it is until it restarts.
 - Turning rules off restores processes to the settings they had before a rule touched them, but only for processes still running since Affinity applied the rule.
 
 ## License

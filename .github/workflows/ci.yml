@@ -20,9 +20,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # "Builds cleanly": any warning in this crate fails the build.
+  # "Builds cleanly": any warning in this workspace fails the build.
   # (Cargo caps lints for dependencies, so their warnings don't count.)
-  RUSTFLAGS: -D warnings
+  # crt-static links the C runtime into both exes; it repeats
+  # .cargo/config.toml, which RUSTFLAGS replaces.
+  RUSTFLAGS: -D warnings -C target-feature=+crt-static
 
 jobs:
   build:
@@ -37,10 +39,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build (release)
-        run: cargo build --release --locked
+        run: cargo build --release --locked --workspace
 
+      # Release mode reuses the build above instead of compiling everything again.
       - name: Test
-        run: cargo test --locked
+        run: cargo test --release --locked --workspace
+
+      - name: Build installer
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Null }
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -eq 'affinity_tool' | Select-Object -ExpandProperty version
+          & $iscc /Qp "/DAppVersion=$version" "/DBinDir=..\target\release" installer\affinity.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: affinity-build
+          path: |
+            dist/*.exe
+            target/release/affinity_tool.exe
+            target/release/affinity-helper.exe
+          retention-days: 7
 
   release:
     name: Release
@@ -76,19 +99,29 @@ jobs:
 
       - name: Build (release)
         if: steps.version.outputs.exists == 'false'
-        run: cargo build --release --locked
+        run: cargo build --release --locked --workspace
 
+      # Two downloads: an installer (Program Files, Start menu, uninstaller)
+      # and a portable zip. The system helper has to sit next to Affinity.exe
+      # for its "System helper" switch, so the portable build is a zip.
       - name: Package
         if: steps.version.outputs.exists == 'false'
         run: |
-          $name = "Affinity-${{ steps.version.outputs.tag }}-windows-x64"
+          $tag = "${{ steps.version.outputs.tag }}"
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/affinity_tool.exe "dist/$name.exe"
-          $stage = New-Item -ItemType Directory "dist/$name"
+
+          $stage = New-Item -ItemType Directory "dist/Affinity-$tag-portable"
           Copy-Item target/release/affinity_tool.exe "$stage/Affinity.exe"
+          Copy-Item target/release/affinity-helper.exe $stage
           Copy-Item LICENSE, README.md, assets/THIRD_PARTY_LICENSES.txt $stage
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$name.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Affinity-$tag-windows-x64-portable.zip"
           Remove-Item -Recurse $stage
+
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Null }
+          & $iscc /Qp "/DAppVersion=${{ steps.version.outputs.version }}" "/DBinDir=..\target\release" installer\affinity.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           Get-ChildItem dist -File | ForEach-Object {
             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
           } | Set-Content dist/SHA256SUMS.txt

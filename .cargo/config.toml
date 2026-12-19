@@ -1,0 +1,5 @@
+# Link the C runtime statically, so neither exe needs the Visual C++
+# runtime DLLs (and the helper loads nothing that isn't part of Windows).
+# CI sets RUSTFLAGS, which replaces this; it repeats the flag there.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
