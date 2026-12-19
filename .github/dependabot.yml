@@ -1,0 +1,36 @@
+# Weekly dependency updates, grouped to keep the PR count down. Each PR
+# runs CI ("Build and test"), which must pass before it can merge; the
+# build regenerates the third-party license list, so it never ships stale.
+#
+# Security updates (PRs as soon as an advisory is published) are switched
+# on in the repository's settings, not here: Settings > Code security >
+# Dependabot alerts and Dependabot security updates.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: deps
+    groups:
+      # Groups are matched in order; a dependency joins the first that fits.
+      gpui:
+        patterns: ["gpui*"]
+      windows:
+        patterns: ["windows*"]
+      everything-else:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]
