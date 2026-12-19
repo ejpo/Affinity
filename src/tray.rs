@@ -23,9 +23,6 @@ const ID_AUTOSTART: &str = "autostart";
 const ID_NOTIFY: &str = "notify";
 const ID_QUIT: &str = "quit";
 const RULE_PREFIX: &str = "rule:";
-/// The id tray-icon gives the first (here, only) icon it creates; needed to
-/// address the icon directly for notifications.
-const TRAY_ICON_ID: u32 = 1;
 
 /// One line in the "Saved rules" submenu.
 #[derive(Clone, PartialEq)]
@@ -39,6 +36,9 @@ pub struct Tray {
     rules_enabled: CheckMenuItem,
     autostart: CheckMenuItem,
     notify: CheckMenuItem,
+    /// The icon's id in Shell_NotifyIcon calls, found at startup (see
+    /// `find_icon_id`); `None` if it couldn't be found.
+    icon_id: Option<u32>,
     rules: Submenu,
     shown_rules: Vec<RuleLine>,
 }
@@ -110,7 +110,11 @@ impl Tray {
             }
         }));
 
-        let mut this = Self { _icon: tray, rules_enabled, autostart, notify, rules, shown_rules: Vec::new() };
+        let icon_id = find_icon_id(tray.window_handle());
+        if icon_id.is_none() {
+            affinity_helper::log::write("couldn't find the tray icon's id; notifications won't show");
+        }
+        let mut this = Self { _icon: tray, rules_enabled, autostart, notify, icon_id, rules, shown_rules: Vec::new() };
         this.set_rules(Vec::new());
         Ok(this)
     }
@@ -132,8 +136,7 @@ impl Tray {
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: HWND(self._icon.window_handle()),
-            // tray-icon numbers its icons from 1, and this is the only one.
-            uID: TRAY_ICON_ID,
+            uID: self.icon_id.ok_or("couldn't find the tray icon")?,
             uFlags: NIF_INFO,
             dwInfoFlags: NIIF_NONE | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME,
             ..Default::default()
@@ -170,4 +173,23 @@ impl Tray {
         self.rules.set_text(format!("Saved rules ({})", lines.len()));
         self.shown_rules = lines;
     }
+}
+
+/// tray-icon doesn't expose the id it registered the icon under, and its
+/// numbering is internal (it starts at 1 but also uses the counter for
+/// names). Each icon has its own window, so ask Windows: a modify that
+/// changes nothing succeeds only for the id that window really has.
+fn find_icon_id(hwnd: *mut std::ffi::c_void) -> Option<u32> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{NIM_MODIFY, NOTIFY_ICON_DATA_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW};
+    (1..=64).find(|&id| {
+        let nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(hwnd),
+            uID: id,
+            uFlags: NOTIFY_ICON_DATA_FLAGS(0),
+            ..Default::default()
+        };
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool()
+    })
 }

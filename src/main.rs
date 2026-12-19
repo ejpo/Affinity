@@ -105,6 +105,8 @@ struct AffinityApp {
     update: Option<update::Release>,
     /// An update check or download is running.
     update_busy: bool,
+    /// Show only processes that a saved or system rule matches.
+    rules_only: bool,
     status: Option<Status>,
 
     hwnd: Option<Hwnd>,
@@ -179,6 +181,7 @@ impl AffinityApp {
             system_applied: None,
             update: None,
             update_busy: false,
+            rules_only: false,
             status: None,
             hwnd: None,
             window: None,
@@ -823,6 +826,7 @@ impl AffinityApp {
             .procs
             .iter()
             .enumerate()
+            .filter(|(_, p)| !self.rules_only || self.has_rule(&p.name))
             .filter(|(_, p)| {
                 needle.is_empty()
                     || p.name.to_lowercase().contains(&needle)
@@ -830,6 +834,17 @@ impl AffinityApp {
             })
             .map(|(i, _)| i)
             .collect();
+    }
+
+    /// A saved rule, or a system rule for an exe of this name.
+    fn has_rule(&self, exe: &str) -> bool {
+        self.config.rule_for(exe).is_some() || self.helper.rules.iter().any(|r| r.exe_name().eq_ignore_ascii_case(exe))
+    }
+
+    fn toggle_rules_only(&mut self, cx: &mut Context<Self>) {
+        self.rules_only = !self.rules_only;
+        self.refilter();
+        cx.notify();
     }
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -1086,6 +1101,10 @@ impl AffinityApp {
                             .child(format!("{} / {}", self.visible.len(), self.procs.len())),
                     ),
             )
+            .child(
+                chip("rules-only", "Rules only", self.rules_only, cx.listener(|this, _, _, cx| this.toggle_rules_only(cx)))
+                    .py(px(7.)),
+            )
             .when(self.elevated, |d| {
                 d.child(
                     div()
@@ -1271,6 +1290,17 @@ impl AffinityApp {
                         let p = &this.procs[ix];
                         let is_sel = selected_pid == Some(p.pid);
                         let has_rule = this.config.rule_for(&p.name).is_some();
+                        // A system rule for this exe name: Some(true) if the
+                        // helper reports it applied, Some(false) if not (yet).
+                        let system_rule = this
+                            .helper
+                            .rules
+                            .iter()
+                            .find(|r| r.exe_name().eq_ignore_ascii_case(&p.name))
+                            .map(|r| {
+                                this.helper.running
+                                    && this.helper.status_for(&r.path).is_some_and(|s| s.state == sys::State::Applied)
+                            });
                         let dim = p.priority.is_none();
                         Some(
                             div()
@@ -1303,6 +1333,18 @@ impl AffinityApp {
                                                     .bg(rgb(0x24406e))
                                                     .text_color(rgb(0xa9c8ff))
                                                     .child("rule"),
+                                            )
+                                        })
+                                        .when_some(system_rule, |d, applied| {
+                                            let (bg, fg) = if applied { (0x1f4d36, 0x8fe3b0) } else { (0x4a3d1c, 0xe6c87a) };
+                                            d.child(
+                                                div()
+                                                    .text_xs()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .bg(rgb(bg))
+                                                    .text_color(rgb(fg))
+                                                    .child(if applied { "system rule" } else { "system rule · not applied" }),
                                             )
                                         }),
                                 )

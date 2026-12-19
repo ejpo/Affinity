@@ -17,6 +17,8 @@
 ### Process control
 - **Live process list** of every running process with its PID, priority class and CPU affinity, refreshed every 2 seconds. Processes you don't have rights to open (system and protected processes) are shown greyed out.
 - **Type to filter** by name or PID. Typing anywhere in the window filters the list, including Unicode, IME input and paste (Ctrl+V). Backspace deletes a character, Ctrl+Backspace or Esc clears the filter, and Enter selects the only match.
+- **Rules only** next to the filter shows just the running processes that a saved rule or a system rule matches.
+- **Pills on each row:** blue *rule* for a saved rule; green *system rule* when the system helper reports its rule applied, amber *system rule · not applied* when it isn't (helper stopped, waiting, or failed).
 - **CPU affinity editor** with one toggle per logical processor, plus presets: *All*, *First half*, *Second half* and *Even*.
 - **Priority classes:** Idle, Below normal, Normal, Above normal, High and Realtime. Realtime needs administrator rights; without them Windows silently uses High.
 

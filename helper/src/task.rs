@@ -56,10 +56,15 @@ fn existing() -> windows::core::Result<Option<IRegisteredTask>> {
 /// With `Mode::WithApp`, logged-on users may also read and run it, so a
 /// standard Affinity can start it without a UAC prompt. Running it only
 /// ever starts the fixed exe in Program Files with `run`, which applies the
-/// rules administrators approved; users can't change, stop or delete it.
+/// rules administrators approved; users can't change or delete it.
+///
+/// The users' ACE uses specific rights (FR, FX: 0x1200a9), not generic
+/// ones (GR, GX): Task Scheduler stores the descriptor as given, and a
+/// stored ACE with only generic rights never matches an access check, so
+/// users couldn't even read the task.
 fn task_sddl(mode: Mode) -> &'static str {
     match mode {
-        Mode::WithApp => "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;GRGX;;;AU)",
+        Mode::WithApp => "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;AU)",
         Mode::Always => "D:P(A;;FA;;;BA)(A;;FA;;;SY)",
     }
 }
@@ -84,11 +89,22 @@ fn register_xml(xml: String, flags: i32, sddl: &str) -> windows::core::Result<()
     .or_else(|e| if e.code().is_ok() { Ok(()) } else { Err(e) })
 }
 
-/// Create or replace the task. Needs administrator.
+/// Create or replace the task, then set its permissions. Needs
+/// administrator.
+///
+/// The permissions are set again explicitly: when the task already exists,
+/// Task Scheduler keeps its old descriptor and ignores the one passed with
+/// "create or update", so switching modes (or updating a helper from before
+/// modes existed) would otherwise leave users unable to start it.
 pub fn register(exe: &Path, mode: Mode) -> Result<(), String> {
+    use windows::Win32::System::TaskScheduler::TASK_DONT_ADD_PRINCIPAL_ACE;
     let _com = Com::init();
-    register_xml(task_xml(&exe.display().to_string(), mode), TASK_CREATE_OR_UPDATE.0, task_sddl(mode))
-        .map_err(|e| e.message())
+    let sddl = task_sddl(mode);
+    register_xml(task_xml(&exe.display().to_string(), mode), TASK_CREATE_OR_UPDATE.0, sddl)
+        .map_err(|e| e.message())?;
+    let task = existing().map_err(|e| e.message())?.ok_or("the task wasn't registered")?;
+    unsafe { task.SetSecurityDescriptor(&BSTR::from(sddl), TASK_DONT_ADD_PRINCIPAL_ACE.0) }
+        .map_err(|e| format!("couldn't set the task's permissions: {}", e.message()))
 }
 
 /// Check the task definition without registering it (no admin needed).
@@ -219,7 +235,10 @@ mod tests {
 
     #[test]
     fn only_with_app_lets_users_run_it() {
-        assert!(task_sddl(Mode::WithApp).contains("(A;;GRGX;;;AU)"));
+        assert!(task_sddl(Mode::WithApp).contains("(A;;FRFX;;;AU)"));
+        // Specific rights: Task Scheduler stores the descriptor as given, and
+        // generic rights (GR, GX) in a stored ACE never match an access check.
+        assert!(!task_sddl(Mode::WithApp).contains("GR") && !task_sddl(Mode::WithApp).contains("GX"));
         assert!(!task_sddl(Mode::Always).contains(";;;AU)"));
         // Users never get more than read and run.
         assert!(!task_sddl(Mode::WithApp).contains("(A;;FA;;;AU)"));
