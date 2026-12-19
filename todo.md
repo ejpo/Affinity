@@ -70,7 +70,7 @@ Decisions (Ethan, 2026-12-19):
   - Rate-limit, so a program restarting in a loop doesn't flood the
     notification centre.
   - Cover system rules too (the app sees the helper's status change).
-- [ ] **Update check and one-click update** (off by default; asked once on
+- [x] **Update check and one-click update** (off by default; asked once on
   first launch).
   - **Check:** at startup and then daily, compare the running version with
     the latest GitHub release (`api.github.com/repos/ejpo/Affinity/releases/latest`).

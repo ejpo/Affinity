@@ -4,6 +4,7 @@ mod about;
 mod config;
 mod proc;
 mod tray;
+mod update;
 mod win;
 
 use std::collections::{HashMap, HashSet};
@@ -99,6 +100,11 @@ struct AffinityApp {
     /// when one goes up. `None` until the first read, so rules already
     /// applied at startup aren't announced.
     system_applied: Option<HashMap<String, u32>>,
+    /// A newer release found by the update check, until installed or
+    /// dismissed.
+    update: Option<update::Release>,
+    /// An update check or download is running.
+    update_busy: bool,
     status: Option<Status>,
 
     hwnd: Option<Hwnd>,
@@ -171,6 +177,8 @@ impl AffinityApp {
             helper_start: None,
             notes: Notes::default(),
             system_applied: None,
+            update: None,
+            update_busy: false,
             status: None,
             hwnd: None,
             window: None,
@@ -182,6 +190,20 @@ impl AffinityApp {
         };
         this.refresh_helper();
         this.ingest(proc::list_processes(), cx);
+
+        // Daily update check, if it's turned on: shortly after startup, then
+        // the timer looks again every hour.
+        cx.spawn(async move |this, cx| {
+            let mut wait = Duration::from_secs(15);
+            loop {
+                cx.background_executor().timer(wait).await;
+                wait = Duration::from_secs(60 * 60);
+                if this.update(cx, |this, cx| this.check_if_due(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         // Poll the process table off the UI thread.
         cx.spawn(async move |this, cx| {
@@ -432,6 +454,141 @@ impl AffinityApp {
             Err(e) => self.set_status(format!("Couldn't save: {e}"), true),
         }
         self.sync_tray();
+        cx.notify();
+    }
+
+    // ---------- updates ----------
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    }
+
+    /// The daily check, when it's turned on and a day has passed.
+    fn check_if_due(&mut self, cx: &mut Context<Self>) {
+        const DAY: u64 = 24 * 60 * 60;
+        if self.config.update_check == Some(true) && Self::now_secs().saturating_sub(self.config.last_update_check) >= DAY {
+            self.check_for_updates(false, cx);
+        }
+    }
+
+    /// Ask GitHub for the latest release. `manual`: from the menu, so say
+    /// what happened even when there's nothing new.
+    fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        sys::log::write("checking GitHub for a new version");
+        if manual {
+            self.set_status("Checking for updates…", false);
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async { update::latest() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.update_busy = false;
+                this.config.last_update_check = Self::now_secs();
+                let _ = this.config.save();
+                let current = update::current_version();
+                match result {
+                    Ok(r) if r.version > current => {
+                        sys::log::write(&format!("update available: {}", r.tag));
+                        if manual {
+                            this.status = None;
+                        }
+                        this.update = Some(r);
+                    }
+                    Ok(r) => {
+                        sys::log::write(&format!("up to date (latest release {})", r.tag));
+                        if manual {
+                            this.set_status(format!("Affinity is up to date (v{})", env!("CARGO_PKG_VERSION")), false);
+                        }
+                    }
+                    Err(e) => {
+                        sys::log::write(&format!("update check failed: {e}"));
+                        if manual {
+                            this.set_status(format!("Couldn't check for updates: {e}"), true);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Installed copies (Program Files, with the uninstaller next to them)
+    /// can update themselves; portable ones get a link to the release.
+    fn installed_copy() -> bool {
+        let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) else {
+            return false;
+        };
+        dir.join("unins000.exe").is_file()
+            && sys::install_dir().is_some_and(|d| sys::same_path(&d.display().to_string(), &dir.display().to_string()))
+    }
+
+    /// Download the new installer, check it against SHA256SUMS.txt and run
+    /// it (one UAC prompt). Affinity quits so its files can be replaced; the
+    /// installer starts it again.
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(release) = self.update.clone() else { return };
+        if !Self::installed_copy() {
+            self.open_release_page(cx);
+            return;
+        }
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        sys::log::write(&format!("downloading the {} installer", release.tag));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let (path, hash) = update::download_installer(&release)?;
+                    sys::log::write(&format!("installer saved to {} and matches SHA256SUMS.txt ({hash})", path.display()));
+                    update::run_installer(&path, &hash)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.update_busy = false;
+                match result {
+                    Ok(true) => {
+                        sys::log::write("installer started; quitting so it can replace Affinity");
+                        this.quit(cx);
+                        return;
+                    }
+                    Ok(false) => {
+                        sys::log::write("update cancelled at the UAC prompt");
+                        this.set_status("Update cancelled", false);
+                    }
+                    Err(e) => this.set_status(format!("Couldn't update: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_release_page(&mut self, cx: &mut Context<Self>) {
+        let Some(release) = self.update.as_ref() else { return };
+        if let Err(e) = win::open_link(&release.page()) {
+            self.set_status(format!("Couldn't open the release page: {e}"), true);
+        }
+        cx.notify();
+    }
+
+    fn set_update_check(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.update_check = Some(on);
+        sys::log::write(if on { "daily update check turned on" } else { "daily update check turned off" });
+        if let Err(e) = self.config.save() {
+            self.set_status(format!("Couldn't save: {e}"), true);
+        }
+        self.menu_open = false;
+        if on {
+            self.check_if_due(cx);
+        }
         cx.notify();
     }
 
@@ -969,6 +1126,66 @@ impl AffinityApp {
             )
     }
 
+    /// Under the toolbar: the one-time question about update checks, then
+    /// a notice when a newer version is out.
+    fn render_update_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let bar = || {
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_2()
+                .bg(rgb(SURFACE))
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .text_sm()
+        };
+        let small = |b: Stateful<Div>| b.px_3().py_1().text_xs();
+        if self.config.update_check.is_none() {
+            return Some(
+                bar()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child("Check for updates once a day? Affinity asks GitHub whether a new version is out. It sends nothing about you or this PC."),
+                    )
+                    .child(small(button("updates-yes", "Check daily", true, cx.listener(|this, _, _, cx| this.set_update_check(true, cx)))))
+                    .child(small(button("updates-no", "No thanks", false, cx.listener(|this, _, _, cx| this.set_update_check(false, cx))))),
+            );
+        }
+        let release = self.update.as_ref()?;
+        let installed = Self::installed_copy();
+        let text = if self.update_busy {
+            format!("Downloading Affinity {} and checking it against the release's SHA-256 list…", release.tag)
+        } else {
+            format!("Affinity {} is available. You have v{}.", release.tag, env!("CARGO_PKG_VERSION"))
+        };
+        let mut row = bar().child(div().flex_1().text_color(rgb(OK)).child(text));
+        if !self.update_busy {
+            row = row
+                .child(small(button(
+                    "update-install",
+                    if installed { "Install update" } else { "Download" },
+                    true,
+                    cx.listener(|this, _, _, cx| this.install_update(cx)),
+                )))
+                .when(installed, |r| {
+                    r.child(small(button("update-notes", "What's new", false, cx.listener(|this, _, _, cx| this.open_release_page(cx)))))
+                })
+                .child(small(button(
+                    "update-later",
+                    "Later",
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.update = None;
+                        cx.notify();
+                    }),
+                )));
+        }
+        Some(row)
+    }
+
     fn render_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let item = |id: &'static str, label: &'static str, hint: &'static str| {
             div()
@@ -1012,6 +1229,16 @@ impl AffinityApp {
                 item("menu-logs", "Open log folder", "")
                     .on_click(cx.listener(|this, _, _, cx| this.open_log_folder(cx))),
             )
+            .child(div().my_1().h(px(1.)).bg(rgb(BORDER)))
+            .child(item("menu-update-now", "Check for updates", "").on_click(cx.listener(|this, _, _, cx| {
+                this.menu_open = false;
+                this.check_for_updates(true, cx);
+            })))
+            .child({
+                let on = self.config.update_check == Some(true);
+                item("menu-update-daily", "Check daily", if on { "On" } else { "Off" })
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_update_check(!on, cx)))
+            })
             .child(div().my_1().h(px(1.)).bg(rgb(BORDER)))
             .child(
                 item("menu-quit", "Quit", "Stops rules")
@@ -1597,6 +1824,7 @@ impl Render for AffinityApp {
             .font_family("Segoe UI")
             .relative()
             .child(self.render_toolbar(cx))
+            .when_some(self.render_update_bar(cx), |root, bar| root.child(bar))
             .child(
                 div()
                     .flex_1()
@@ -1627,7 +1855,6 @@ impl Render for AffinityApp {
     }
 }
 
-/// System rules have no Realtime (see `affinity_helper::Priority`).
 /// Keeps rule notifications from flooding the notification centre when a
 /// program restarts in a loop: each program at most once a minute, and at
 /// most `PER_MINUTE` in all. Held-back ones are counted into the next.
@@ -1670,6 +1897,7 @@ fn describe(mask: Option<usize>, priority: Option<Priority>, system: usize) -> S
     if parts.is_empty() { "no change".into() } else { parts.join(", ") }
 }
 
+/// System rules have no Realtime (see `affinity_helper::Priority`).
 fn to_system_priority(p: Priority) -> Option<sys::Priority> {
     Some(match p {
         Priority::Idle => sys::Priority::Idle,

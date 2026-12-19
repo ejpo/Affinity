@@ -50,6 +50,10 @@ Name: "{autoprograms}\Affinity"; Filename: "{app}\Affinity.exe"
 
 [Run]
 Filename: "{app}\Affinity.exe"; Description: "Start Affinity"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; After a one-click update from inside Affinity (silent, /UPDATE=1): start it
+; again, as the user rather than as administrator. postinstall, so it runs
+; last, after the system helper (if on) is set up again.
+Filename: "{app}\Affinity.exe"; Description: "Start Affinity"; Flags: nowait postinstall runasoriginaluser; Check: StartAfterUpdate
 
 [UninstallRun]
 ; Removes the optional system helper (its task and settings), if it was on.
@@ -64,6 +68,11 @@ const
   HelperTask = 'AffinityTool system helper';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   RunValue = 'AffinityTool';
+
+function StartAfterUpdate: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:update|0}') = '1');
+end;
 
 function HelperIsSetUp: Boolean;
 begin

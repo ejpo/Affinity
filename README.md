@@ -78,8 +78,15 @@ How it's kept small and hard to misuse:
 
 Affinity itself also removes every privilege except `SeIncreaseBasePriorityPrivilege` (Realtime priority) and `SeChangeNotifyPrivilege` at startup. That matters if someone runs it as administrator anyway. *About Affinity* lists the privileges it holds.
 
+### Updates (off until you say yes)
+- **Asked once:** the first time Affinity opens, a bar asks whether to check for updates once a day. Until you answer, and if you say no, it never contacts GitHub by itself. **☰ → Check daily** changes your answer; **☰ → Check for updates** checks once, now.
+- **The check** asks GitHub's API for the latest release of this repository. It sends a plain request with a generic `AffinityTool-updater/<version>` user agent, and nothing about you or the PC.
+- **Installing:** when a newer version is out, a bar offers **Install update**. Affinity downloads the new installer, checks its SHA-256 against the release's `SHA256SUMS.txt`, locks the file so it can't be swapped, checks it again, and runs it: one UAC prompt, a silent install, and Affinity starts again. The system helper, if it's on, is set up again with the new version. Portable copies get a **Download** link to the release page instead.
+- **Pinned TLS:** every connection (the API, the download link and the host it redirects to) must chain to one of a few certificate authority keys built into Affinity: Sectigo/USERTrust, Let's Encrypt (ISRG) and DigiCert, the CAs GitHub uses now or has used. A certificate from a root added on this PC, such as TLS inspection or malware, or from any other CA, is refused before anything is read or any redirect followed, with no fallback. If GitHub moves to a CA outside that set, updating stops working until you install a newer Affinity by hand.
+- **Not code-signed:** releases aren't Authenticode-signed, so the checksum list comes from the same release as the installer. The pins make sure both come from GitHub.
+
 ### Window
-- **☰ menu** with *About Affinity*, *Hide to tray* and *Quit*.
+- **☰ menu** with *About Affinity*, *Hide to tray*, *Open log folder*, *Check for updates*, *Check daily* and *Quit*.
 - **About panel** showing the version, author, license, the Rust compiler and target it was built with, the GPUI version, and the full license texts of all 269 third-party crates compiled into the app.
 
 ## Memory and CPU footprint
@@ -168,13 +175,15 @@ Each push to `main` builds again and publishes a release tagged with the version
 | `src/config.rs` | Saved rules (`config.json`) and the Start with Windows setting |
 | `src/tray.rs` | Tray icon and its context menu |
 | `src/win.rs` | Hide and show the window, single-instance guard, privileges, running the helper through UAC |
+| `src/update.rs` | Update check and download over WinHTTP with pinned TLS, SHA-256 checks, running the installer |
 | `src/about.rs` | About panel and the third-party license parser |
-| `build.rs` | Embeds the icon and records the rustc and GPUI versions for the About panel |
+| `build.rs` | Embeds the icon and version resource, and records the rustc and GPUI versions for the About panel |
 | `helper/src/lib.rs`, `helper/src/reg.rs` | Shared with the app: system-rule format and limits, registry layout, helper status |
-| `helper/src/main.rs` | The helper's commands: `run`, `install`, `uninstall`, `set-rules` |
+| `helper/src/main.rs` | The helper's commands: `run`, `install`, `uninstall`, `set-rules`, `set-mode` |
 | `helper/src/run.rs` | The helper's enforcement loop |
 | `helper/src/sec.rs` | Privilege removal, the SeDebugPrivilege window, integrity and folder-permission checks |
 | `helper/src/task.rs` | The helper's Task Scheduler task |
+| `helper/src/presence.rs` | The marker that tells the helper Affinity is running |
 | `installer/affinity.iss` | Inno Setup installer script |
 | `assets/` | Icon sources, resource script, generated third-party licenses |
 | `tools/icongen/` | Standalone SVG-to-ICO renderer, not part of the app |
