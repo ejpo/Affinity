@@ -2,7 +2,7 @@ name: CI
 
 # Pull requests into main must pass "Build and test" (required by the
 # main branch ruleset). Every push to main, which only happens by merging
-# such a PR, builds again and publishes a release.
+# such a PR, builds again and publishes a release from that build.
 on:
   pull_request:
     branches: [main]
@@ -30,18 +30,57 @@ jobs:
   build:
     name: Build and test
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       # checkout v6.0.3+ is needed for this repo's SHA-256 object format.
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # Compiled dependencies, keyed on the toolchain, RUSTFLAGS and
+      # Cargo.lock. Only main saves: PRs restore main's cache but don't
+      # save their own, so they can't push main's out of the 10 GB limit.
+      # A run whose tests fail still saves what it compiled.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Read version
+        id: version
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -eq 'affinity_tool' | Select-Object -ExpandProperty version
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      # Same version as used locally, so the output matches byte for byte.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+
+      # The About panel embeds this list, so every build regenerates it:
+      # a dependency update (Dependabot) can't ship a stale one. A stale
+      # committed copy only warns; the build uses the fresh one.
+      - name: Third-party licenses
+        run: |
+          cargo fetch --locked
+          cargo about generate about.hbs -o assets/THIRD_PARTY_LICENSES.new
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $old = (Get-Content assets/THIRD_PARTY_LICENSES.txt -Raw) -replace "`r`n", "`n"
+          $new = (Get-Content assets/THIRD_PARTY_LICENSES.new -Raw) -replace "`r`n", "`n"
+          Move-Item -Force assets/THIRD_PARTY_LICENSES.new assets/THIRD_PARTY_LICENSES.txt
+          if ($old -ne $new) {
+            "::warning title=Third-party licenses out of date::The committed assets/THIRD_PARTY_LICENSES.txt doesn't match the dependencies. This build uses a fresh copy. To update the committed one, run: cargo about generate about.hbs -o assets/THIRD_PARTY_LICENSES.txt"
+          }
 
       - name: Build (release)
         run: cargo build --release --locked --workspace
 
-      # Release mode reuses the build above instead of compiling everything again.
+      # Tests run against the optimized build. panic = "abort" in the
+      # release profile makes this compile the dependencies a second time
+      # with unwinding (the test harness needs it); a warm cache holds
+      # both, and the abort setting keeps the shipped exes smaller.
       - name: Test
         run: cargo test --release --locked --workspace
 
@@ -49,12 +88,11 @@ jobs:
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Null }
-          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
-            Where-Object name -eq 'affinity_tool' | Select-Object -ExpandProperty version
-          & $iscc /Qp "/DAppVersion=$version" "/DBinDir=..\target\release" installer\affinity.iss
+          & $iscc /Qp "/DAppVersion=${{ steps.version.outputs.version }}" "/DBinDir=..\target\release" installer\affinity.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem dist
 
+      # Exactly what was tested; the Release job publishes these files.
       - name: Upload build
         uses: actions/upload-artifact@v7
         with:
@@ -63,6 +101,8 @@ jobs:
             dist/*.exe
             target/release/affinity_tool.exe
             target/release/affinity-helper.exe
+            assets/THIRD_PARTY_LICENSES.txt
+          if-no-files-found: error
           retention-days: 7
 
   release:
@@ -74,53 +114,50 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.build.outputs.version }}
     steps:
+      # For LICENSE and README in the zip. The third-party licenses come
+      # from the build, which regenerated them.
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Read version
-        id: version
+      - name: Check for an existing release
+        id: release
         run: |
-          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
-            Where-Object name -eq 'affinity_tool' | Select-Object -ExpandProperty version
-          $tag = "v$version"
+          $tag = "v$env:VERSION"
           gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
           $exists = $LASTEXITCODE -eq 0
           $global:LASTEXITCODE = 0
-          "version=$version" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "exists=$($exists.ToString().ToLower())" >> $env:GITHUB_OUTPUT
           if ($exists) {
             "::notice title=No release::$tag is already released. Bump the version in Cargo.toml to publish a new release."
           }
 
-      - name: Build (release)
-        if: steps.version.outputs.exists == 'false'
-        run: cargo build --release --locked --workspace
+      # No second compile: the release ships the build job's tested exes
+      # and installer.
+      - name: Download build
+        if: steps.release.outputs.exists == 'false'
+        uses: actions/download-artifact@v8
+        with:
+          name: affinity-build
+          path: build
 
       # Two downloads: an installer (Program Files, Start menu, uninstaller)
       # and a portable zip. The system helper has to sit next to Affinity.exe
       # for its "System helper" switch, so the portable build is a zip.
       - name: Package
-        if: steps.version.outputs.exists == 'false'
+        if: steps.release.outputs.exists == 'false'
         run: |
-          $tag = "${{ steps.version.outputs.tag }}"
+          $tag = "${{ steps.release.outputs.tag }}"
           New-Item -ItemType Directory dist | Out-Null
+          Copy-Item build/dist/*.exe dist/
 
           $stage = New-Item -ItemType Directory "dist/Affinity-$tag-portable"
-          Copy-Item target/release/affinity_tool.exe "$stage/Affinity.exe"
-          Copy-Item target/release/affinity-helper.exe $stage
-          Copy-Item LICENSE, README.md, assets/THIRD_PARTY_LICENSES.txt $stage
+          Copy-Item build/target/release/affinity_tool.exe "$stage/Affinity.exe"
+          Copy-Item build/target/release/affinity-helper.exe $stage
+          Copy-Item LICENSE, README.md, build/assets/THIRD_PARTY_LICENSES.txt $stage
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/Affinity-$tag-windows-x64-portable.zip"
           Remove-Item -Recurse $stage
-
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Null }
-          & $iscc /Qp "/DAppVersion=${{ steps.version.outputs.version }}" "/DBinDir=..\target\release" installer\affinity.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Get-ChildItem dist -File | ForEach-Object {
             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
@@ -128,10 +165,10 @@ jobs:
           Get-Content dist/SHA256SUMS.txt
 
       - name: Publish release
-        if: steps.version.outputs.exists == 'false'
+        if: steps.release.outputs.exists == 'false'
         run: |
-          gh release create "${{ steps.version.outputs.tag }}" dist/* `
+          gh release create "${{ steps.release.outputs.tag }}" dist/* `
             --repo $env:GITHUB_REPOSITORY `
             --target $env:GITHUB_SHA `
-            --title "Affinity ${{ steps.version.outputs.tag }}" `
+            --title "Affinity ${{ steps.release.outputs.tag }}" `
             --generate-notes

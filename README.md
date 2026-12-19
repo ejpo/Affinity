@@ -17,6 +17,8 @@
 ### Process control
 - **Live process list** of every running process with its PID, priority class and CPU affinity, refreshed every 2 seconds. Processes you don't have rights to open (system and protected processes) are shown greyed out.
 - **Type to filter** by name or PID. Typing anywhere in the window filters the list, including Unicode, IME input and paste (Ctrl+V). Backspace deletes a character, Ctrl+Backspace or Esc clears the filter, and Enter selects the only match.
+- **Rules only** next to the filter shows just the running processes that a saved rule or a system rule matches.
+- **Pills on each row:** blue *rule* for a saved rule; green *system rule* when the system helper reports its rule applied, amber *system rule · not applied* when it isn't (helper stopped, waiting, or failed).
 - **CPU affinity editor** with one toggle per logical processor, plus presets: *All*, *First half*, *Second half* and *Even*.
 - **Priority classes:** Idle, Below normal, Normal, Above normal, High and Realtime. Realtime needs administrator rights; without them Windows silently uses High.
 
@@ -24,6 +26,7 @@
 - **Apply & remember** saves a rule keyed on the executable name (e.g. `game.exe`).
 - Rules are applied automatically to every matching process, including ones started later. Affinity checks for new processes every 2 seconds.
 - **Apply rules** is a master on/off switch. Turning it off **restores the original affinity and priority** of every process a rule changed, and turning it back on re-applies the rules.
+- **Notify** (off by default) shows a Windows notification when a rule is applied to a newly started process, such as "game.exe: cores 0-3, High". System rules are included. To avoid floods from a program restarting in a loop, each program is announced at most once a minute and at most three a minute in all; the next notification says how many were held back. Rules applied to processes already running when Affinity starts aren't announced. Do Not Disturb holds them back as usual.
 - Rules are stored in `%APPDATA%\AffinityTool\config.json`.
 
 ### Tray and startup
@@ -32,6 +35,8 @@
   - **Open Affinity**
   - **Apply saved rules:** the on/off switch
   - **Saved rules:** every rule with its cores, priority and how many matching processes are running. Click one to open the window filtered to that program.
+  - **Notify when rules apply**
+  - **Check for updates daily**
   - **Start with Windows**
   - **Quit**
 - **Start with Windows** adds an entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. It needs no admin rights. Launched that way, Affinity starts hidden in the tray, as a standard (unelevated) program.
@@ -45,13 +50,16 @@ Services such as `audiodg.exe` (the Windows audio engine, run by LOCAL SERVICE) 
   - a Task Scheduler task, *AffinityTool system helper*, is registered to run it as SYSTEM from boot.
 - **Using it:** select a process Affinity can't change and press **Apply as system rule**. Each new or removed system rule asks for administrator approval; the prompt's details show the exact rule. The helper applies it within a few seconds, and again every time that program starts, before anyone logs on.
 - **Keeping it applied:** every 2 seconds the helper checks that each process it changed still matches its rule, and puts it back if something else (another tool, Task Manager) has changed it. Each correction is logged. If a process is changed back more than 5 times in a minute, the helper stops correcting it and marks the rule *Failed: something else keeps changing it*, so two tools never fight forever. While a system rule exists, changing that process by hand is undone within 2 seconds; edit or remove the rule instead.
-- **At startup:** no UAC prompt. The helper starts as SYSTEM at boot, before anyone logs on, and *Start with Windows* starts Affinity itself as a standard program. Administrator approval is only needed when you turn the helper on or off, or add, change or remove a system rule.
+- **When it runs:** by default, **only while Affinity is running** (including in the tray). Affinity starts the helper's task when it opens, and the helper stops a few seconds after the last Affinity quits, so the SYSTEM process exists only while you use Affinity. Processes keep the cores it set. To apply system rules from boot instead, before anyone logs on, untick *Run the helper only while Affinity runs* (a UAC prompt, like a rule change).
+  - Starting the task needs no UAC prompt: in this mode the task lets logged-on users *run* it, and nothing more. Running it only ever starts the fixed helper in Program Files, which applies the rules administrators approved.
+  - Affinity tells the helper it's running by holding `Global\AffinityTool.Running` open. Anything could create that object, but it can only keep the helper running, never make it do anything else.
+- **At startup:** no UAC prompt in either mode. *Start with Windows* starts Affinity as a standard program, which starts the helper (or it's already running from boot). Administrator approval is only needed to turn the helper on or off, change when it runs, or add, change or remove a system rule.
 - **Turning it off:** untick the box (one more UAC prompt). This removes the task, the system rules and the copied exe.
 - **Status:** the *System rules* list shows whether the helper is running, and for each rule whether it was applied, is waiting for the program to start, or failed and why.
 
 ### Logs
 - **`C:\Program Files\AffinityTool\helper.log`:** what the system helper did: each install, uninstall and rule change, the privileges it kept, and the result for every process a system rule matched, with the reason when something failed. Only administrators can change it; anyone can read it. The helper only writes there after checking that only administrators can change the folder.
-- **`%LOCALAPPDATA%\AffinityTool\app.log`:** the app's side: startup, each helper command it ran through a UAC prompt with how the prompt was answered and the exit code, and any error shown in the window.
+- **`%LOCALAPPDATA%\AffinityTool\app.log`:** the app's side: startup (including starts hidden at logon and second launches), each saved rule applied or failed with the cores and priority, changes made by hand, rules saved and removed, saved rules turned on or off, tray menu commands, the startup setting, each helper command it ran through a UAC prompt with how the prompt was answered and the exit code, and any error shown in the window. **☰ → Open log folder** opens it.
 
 Each log is moved to `*.old.log` once it passes 512 KB, so together they never take more than about 2 MB.
 
@@ -73,8 +81,15 @@ How it's kept small and hard to misuse:
 
 Affinity itself also removes every privilege except `SeIncreaseBasePriorityPrivilege` (Realtime priority) and `SeChangeNotifyPrivilege` at startup. That matters if someone runs it as administrator anyway. *About Affinity* lists the privileges it holds.
 
+### Updates (off until you say yes)
+- **Asked once:** the first time Affinity opens, a bar asks whether to check for updates once a day. The setting is saved as off straight away (`update_check` in `config.json`), so the question doesn't come back even if you ignore it, and Affinity never contacts GitHub by itself unless you turn it on. **Check for updates daily**, in the ☰ menu and the tray menu, changes it; **☰ → Check for updates** checks once, now.
+- **The check** asks GitHub's API for the latest release of this repository. It sends a plain request with a generic `AffinityTool-updater/<version>` user agent, and nothing about you or the PC.
+- **Installing:** when a newer version is out, a bar offers **Install update**. Affinity downloads the new installer, checks its SHA-256 against the release's `SHA256SUMS.txt`, locks the file so it can't be swapped, checks it again, and runs it: one UAC prompt, a silent install, and Affinity starts again. The system helper, if it's on, is set up again with the new version. Portable copies get a **Download** link to the release page instead.
+- **Pinned TLS:** every connection (the API, the download link and the host it redirects to) must chain to one of a few certificate authority keys built into Affinity: Sectigo/USERTrust, Let's Encrypt (ISRG) and DigiCert, the CAs GitHub uses now or has used. A certificate from a root added on this PC, such as TLS inspection or malware, or from any other CA, is refused before anything is read or any redirect followed, with no fallback. If GitHub moves to a CA outside that set, updating stops working until you install a newer Affinity by hand.
+- **Not code-signed:** releases aren't Authenticode-signed, so the checksum list comes from the same release as the installer. The pins make sure both come from GitHub.
+
 ### Window
-- **☰ menu** with *About Affinity*, *Hide to tray* and *Quit*.
+- **☰ menu** with *About Affinity*, *Hide to tray*, *Open log folder*, *Check for updates*, *Check for updates daily* and *Quit*.
 - **About panel** showing the version, author, license, the Rust compiler and target it was built with, the GPUI version, and the full license texts of all 269 third-party crates compiled into the app.
 
 ## Memory and CPU footprint
@@ -107,7 +122,7 @@ Prebuilt releases are on the [Releases page](https://github.com/ejpo/Affinity/re
 Neither is code-signed, so Windows SmartScreen may say "Windows protected your PC" the first time. Choose **More info → Run anyway**. To check a download first, compare its hash with `SHA256SUMS.txt`:
 
 ```powershell
-(Get-FileHash .\Affinity-v0.2.0-setup.exe -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\Affinity-v0.3.0-setup.exe -Algorithm SHA256).Hash.ToLower()
 ```
 
 ## Building
@@ -129,7 +144,7 @@ cargo test --release --workspace
 The installer is built with [Inno Setup 6](https://jrsoftware.org/isinfo.php) from [`installer/affinity.iss`](installer/affinity.iss):
 
 ```powershell
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.2.0 installer\affinity.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.3.0 installer\affinity.iss
 ```
 
 ### CI and releases
@@ -163,13 +178,15 @@ Each push to `main` builds again and publishes a release tagged with the version
 | `src/config.rs` | Saved rules (`config.json`) and the Start with Windows setting |
 | `src/tray.rs` | Tray icon and its context menu |
 | `src/win.rs` | Hide and show the window, single-instance guard, privileges, running the helper through UAC |
+| `src/update.rs` | Update check and download over WinHTTP with pinned TLS, SHA-256 checks, running the installer |
 | `src/about.rs` | About panel and the third-party license parser |
-| `build.rs` | Embeds the icon and records the rustc and GPUI versions for the About panel |
+| `build.rs` | Embeds the icon and version resource, and records the rustc and GPUI versions for the About panel |
 | `helper/src/lib.rs`, `helper/src/reg.rs` | Shared with the app: system-rule format and limits, registry layout, helper status |
-| `helper/src/main.rs` | The helper's commands: `run`, `install`, `uninstall`, `set-rules` |
+| `helper/src/main.rs` | The helper's commands: `run`, `install`, `uninstall`, `set-rules`, `set-mode` |
 | `helper/src/run.rs` | The helper's enforcement loop |
 | `helper/src/sec.rs` | Privilege removal, the SeDebugPrivilege window, integrity and folder-permission checks |
 | `helper/src/task.rs` | The helper's Task Scheduler task |
+| `helper/src/presence.rs` | The marker that tells the helper Affinity is running |
 | `installer/affinity.iss` | Inno Setup installer script |
 | `assets/` | Icon sources, resource script, generated third-party licenses |
 | `tools/icongen/` | Standalone SVG-to-ICO renderer, not part of the app |

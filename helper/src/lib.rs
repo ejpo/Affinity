@@ -8,7 +8,9 @@
 //! nothing a standard process writes can steer the helper.
 
 pub mod log;
+pub mod presence;
 pub mod reg;
+pub mod task;
 
 /// Whether this process runs with an elevated (administrator) token.
 ///
@@ -65,6 +67,49 @@ pub fn program_files() -> Option<std::path::PathBuf> {
 pub fn install_dir() -> Option<std::path::PathBuf> {
     program_files().map(|p| p.join(INSTALL_DIR))
 }
+
+/// When the helper runs. Stored with the rules in HKLM, so changing it
+/// needs administrator approval, like a rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// The default: only while Affinity is running (in any session). No
+    /// boot trigger; Affinity starts the task when it opens, and the helper
+    /// exits soon after the last Affinity closes.
+    #[default]
+    WithApp,
+    /// From boot, before anyone logs on, until turned off.
+    Always,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::WithApp => "with-app",
+            Mode::Always => "always",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Mode::WithApp, Mode::Always].into_iter().find(|m| m.as_str().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// The stored mode. `None` for a helper installed before modes existed:
+    /// that one runs from boot (`Always`) until `install` moves it to the
+    /// default.
+    pub fn stored() -> Option<Self> {
+        reg::read_string(reg::VALUE_MODE).and_then(|s| Self::parse(&s))
+    }
+
+    /// The mode the installed helper actually runs in.
+    pub fn current() -> Self {
+        Self::stored().unwrap_or(Mode::Always)
+    }
+}
+
+/// With `Mode::WithApp`, the helper exits once no Affinity has been running
+/// for this long (a little slack for Affinity restarting or updating).
+pub const WITH_APP_GRACE_SECS: u64 = 10;
+
 /// Seconds between the helper's passes over the process list.
 pub const PASS_SECS: u64 = 2;
 /// The helper refreshes its heartbeat at least this often...
@@ -317,6 +362,7 @@ pub struct HelperState {
     /// Its heartbeat is recent.
     pub running: bool,
     pub version: Option<String>,
+    pub mode: Mode,
     /// Full path of the installed helper exe.
     pub exe: Option<String>,
     pub rules: Vec<SystemRule>,
@@ -332,6 +378,7 @@ impl HelperState {
             installed: exe.is_some(),
             running: heartbeat != 0 && age_secs <= STALE_SECS,
             version: reg::read_string(reg::VALUE_VERSION),
+            mode: Mode::current(),
             exe,
             rules: reg::read_multi(reg::VALUE_RULES)
                 .unwrap_or_default()
@@ -394,6 +441,16 @@ mod tests {
     fn status_round_trip_keeps_pipes_in_detail() {
         let s = RuleStatus { path: r"C:\a.exe".into(), state: State::Failed, detail: "a | b".into() };
         assert_eq!(RuleStatus::parse(&s.to_line()).unwrap(), s);
+    }
+
+    #[test]
+    fn modes_round_trip_and_default_to_with_app() {
+        for m in [Mode::WithApp, Mode::Always] {
+            assert_eq!(Mode::parse(m.as_str()), Some(m));
+        }
+        assert_eq!(Mode::parse(" ALWAYS "), Some(Mode::Always));
+        assert_eq!(Mode::parse("sometimes"), None);
+        assert_eq!(Mode::default(), Mode::WithApp);
     }
 
     #[test]

@@ -21,7 +21,8 @@ use windows::Win32::System::Threading::{
 use windows::core::PWSTR;
 
 use affinity_helper::{
-    Exit, HEARTBEAT_SECS, PASS_SECS, Priority, RuleStatus, State, SystemRule, log, reg, same_path,
+    Exit, HEARTBEAT_SECS, Mode, PASS_SECS, Priority, RuleStatus, State, SystemRule, WITH_APP_GRACE_SECS, log,
+    presence, reg, same_path,
 };
 
 use crate::sec;
@@ -247,6 +248,7 @@ pub fn run() -> Exit {
     let kept: Vec<String> =
         sec::privileges().into_iter().map(|(n, on)| format!("{n}{}", if on { " (on)" } else { "" })).collect();
     log::write(&format!("privileges kept: {}", if kept.is_empty() { "none".into() } else { kept.join(", ") }));
+    log::write(&format!("mode: {}", Mode::current().as_str()));
     let system_mask = system_mask();
     let mut last_rules: Option<Vec<String>> = None;
     let mut last_status: Vec<String> = Vec::new();
@@ -256,12 +258,29 @@ pub fn run() -> Exit {
     let mut outcomes: HashMap<(u32, u64), (String, Outcome)> = HashMap::new();
     // When each process last drifted from its rule, for the give-up limit.
     let mut drifts: HashMap<(u32, u64), VecDeque<Instant>> = HashMap::new();
+    // When Affinity was last seen gone, for the with-app grace period.
+    let mut absent_since: Option<Instant> = None;
 
     loop {
         // Turned off from Affinity: the key is gone.
         if reg::read_string(reg::VALUE_EXE).is_none() {
             log::write("settings removed (helper turned off); stopping");
             return Exit::Ok;
+        }
+        // Only while Affinity runs (the default): stop once none has been
+        // running for a few seconds. Affinity starts the task again when it
+        // opens. Processes keep the cores the helper set.
+        if Mode::current() == Mode::WithApp && !presence::app_running() {
+            let since = *absent_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(WITH_APP_GRACE_SECS) {
+                log::write("Affinity isn't running, and the helper is set to run only while it does; stopping");
+                // So Affinity shows it as stopped straight away, not after
+                // the heartbeat goes stale.
+                let _ = reg::write_qword(reg::VALUE_HEARTBEAT, 0);
+                return Exit::Ok;
+            }
+        } else {
+            absent_since = None;
         }
         let lines = reg::read_multi(reg::VALUE_RULES).unwrap_or_default();
         if last_rules.as_ref() != Some(&lines) {

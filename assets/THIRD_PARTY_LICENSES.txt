@@ -2877,11 +2877,11 @@ SOFTWARE.
 @@END
 @@LICENSE MIT License
 @@ID MIT
-@@CRATES affinity_tool 0.1.0
+@@CRATES affinity_tool 0.3.0
 @@TEXT
 MIT License
 
-Copyright (c) 2026 Affinity contributors
+Copyright (c) 2026 Ethan O'Donnell
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -2904,7 +2904,7 @@ SOFTWARE.
 @@END
 @@LICENSE MIT License
 @@ID MIT
-@@CRATES accesskit 0.24.1, accesskit_consumer 0.38.0, accesskit_windows 0.34.0, dpi 0.1.2, libm 0.2.16, lyon_geom 1.0.20, lyon_path 1.0.19, profiling-procmacros 1.0.18, profiling 1.0.18, seahash 4.1.0, svg_fmt 0.4.5, taffy 0.16.1, windows-collections 0.3.2, windows-core 0.62.2, windows-future 0.3.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.2.1, windows-numerics 0.3.1, windows-registry 0.6.1, windows-result 0.4.1, windows-strings 0.5.1, windows-sys 0.61.2, windows-threading 0.2.1, windows 0.62.2
+@@CRATES affinity-helper 0.3.0, accesskit 0.24.1, accesskit_consumer 0.38.0, accesskit_windows 0.34.0, dpi 0.1.2, libm 0.2.16, lyon_geom 1.0.20, lyon_path 1.0.19, profiling-procmacros 1.0.18, profiling 1.0.18, seahash 4.1.0, svg_fmt 0.4.5, taffy 0.16.1, windows-collections 0.3.2, windows-core 0.62.2, windows-future 0.3.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.2.1, windows-numerics 0.3.1, windows-registry 0.6.1, windows-result 0.4.1, windows-strings 0.5.1, windows-sys 0.61.2, windows-threading 0.2.1, windows 0.62.2
 @@TEXT
 MIT License
 

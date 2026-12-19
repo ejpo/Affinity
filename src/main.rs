@@ -4,11 +4,12 @@ mod about;
 mod config;
 mod proc;
 mod tray;
+mod update;
 mod win;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
@@ -86,6 +87,28 @@ struct AffinityApp {
     helper: sys::HelperState,
     /// A UAC prompt, or the helper command it started, is in progress.
     helper_busy: bool,
+    /// The helper next to Affinity.exe differs from the installed one (a
+    /// newer or rebuilt Affinity): offer to update it. Checked at startup
+    /// and after each helper command, not every pass.
+    helper_outdated: bool,
+    /// With the helper set to run only while Affinity runs: when Affinity
+    /// last started its task, and the error if that failed.
+    helper_start: Option<(std::time::Instant, Option<String>)>,
+    /// Rate limits for rule notifications.
+    notes: Notes,
+    /// Applied process count per system rule (lower-case path), to notify
+    /// when one goes up. `None` until the first read, so rules already
+    /// applied at startup aren't announced.
+    system_applied: Option<HashMap<String, u32>>,
+    /// A newer release found by the update check, until installed or
+    /// dismissed.
+    update: Option<update::Release>,
+    /// An update check or download is running.
+    update_busy: bool,
+    /// Show only processes that a saved or system rule matches.
+    rules_only: bool,
+    /// Show the one-time question about daily update checks (first start).
+    ask_updates: bool,
     status: Option<Status>,
 
     hwnd: Option<Hwnd>,
@@ -103,7 +126,18 @@ struct AffinityApp {
 impl AffinityApp {
     fn new(show_signal: win::ShowSignal, elevated: bool, cx: &mut Context<Self>) -> Self {
         let system_mask = proc::system_mask();
-        let config = Config::load();
+        let mut config = Config::load();
+        // First start: ask about update checks once, on this run only. "Off"
+        // is saved straight away, so ignoring the question doesn't bring it
+        // back next time; the answer (or the menus) can turn checks on.
+        let ask_updates = config.update_check.is_none();
+        if ask_updates {
+            config.update_check = Some(false);
+            match config.save() {
+                Ok(()) => sys::log::write("first start: asking about daily update checks (saved as off until answered)"),
+                Err(e) => sys::log::write(&format!("couldn't save the update check setting: {e}")),
+            }
+        }
         let autostart = config::autostart_enabled();
 
         // Tray menu events arrive on the UI thread's message loop; forward
@@ -113,12 +147,13 @@ impl AffinityApp {
         let show_tx = tx.clone();
         std::thread::spawn(move || {
             while show_signal.wait() {
+                sys::log::write("a second launch asked this copy to show its window");
                 if show_tx.send_blocking(TrayCmd::Show).is_err() {
                     break;
                 }
             }
         });
-        let tray = match Tray::new(config.rules_enabled, autostart, tx) {
+        let tray = match Tray::new(config.rules_enabled, config.notify_rules, autostart, config.update_check == Some(true), tx) {
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("tray icon unavailable: {e}");
@@ -153,6 +188,14 @@ impl AffinityApp {
             autostart,
             helper: sys::HelperState::read(),
             helper_busy: false,
+            helper_outdated: false,
+            helper_start: None,
+            notes: Notes::default(),
+            system_applied: None,
+            update: None,
+            update_busy: false,
+            rules_only: false,
+            ask_updates,
             status: None,
             hwnd: None,
             window: None,
@@ -162,7 +205,22 @@ impl AffinityApp {
             about: None,
             about_expanded: None,
         };
+        this.refresh_helper();
         this.ingest(proc::list_processes(), cx);
+
+        // Daily update check, if it's turned on: shortly after startup, then
+        // the timer looks again every hour.
+        cx.spawn(async move |this, cx| {
+            let mut wait = Duration::from_secs(15);
+            loop {
+                cx.background_executor().timer(wait).await;
+                wait = Duration::from_secs(60 * 60);
+                if this.update(cx, |this, cx| this.check_if_due(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         // Poll the process table off the UI thread.
         cx.spawn(async move |this, cx| {
@@ -184,10 +242,15 @@ impl AffinityApp {
     /// Take a fresh process snapshot: enforce rules on new PIDs, refilter.
     fn ingest(&mut self, procs: Vec<ProcInfo>, cx: &mut Context<Self>) {
         self.helper = sys::HelperState::read();
+        self.maybe_start_helper(cx);
         let live: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
         self.enforced.retain(|pid, _| live.contains(pid));
         self.failed.retain(|pid, _| live.contains(pid));
 
+        // Not on the first pass: rules applied to what was already running
+        // at startup (or when rules are turned back on) aren't news.
+        let announce = !self.procs.is_empty();
+        let mut applied_now: Vec<(String, String)> = Vec::new();
         let mut procs = procs;
         if self.config.rules_enabled {
             for p in procs.iter_mut() {
@@ -200,11 +263,15 @@ impl AffinityApp {
                 // Recorded even on failure so a protected process isn't retried forever.
                 match proc::apply(p.pid, mask, rule.priority) {
                     Ok(()) => {
+                        let what = describe(mask, rule.priority, self.system_mask);
+                        sys::log::write(&format!("rule applied: {} (pid {}): {what}", p.name, p.pid));
+                        applied_now.push((p.name.clone(), format!("{}: {what}", p.name)));
                         p.affinity = mask.or(p.affinity);
                         p.priority = rule.priority.or(p.priority);
                         self.enforced.insert(p.pid, Some(original));
                     }
                     Err(e) => {
+                        sys::log::write(&format!("rule failed: {} (pid {}): {e}", p.name, p.pid));
                         self.failed.insert(p.pid, (p.name.clone(), e));
                         self.enforced.insert(p.pid, None);
                     }
@@ -212,6 +279,12 @@ impl AffinityApp {
             }
         }
 
+        if announce {
+            for (exe, text) in applied_now {
+                self.notify_rule(&exe, text);
+            }
+        }
+        self.notify_system_rules();
         self.procs = procs;
         if let Some((pid, _)) = &self.selected {
             if !live.contains(pid) {
@@ -227,6 +300,7 @@ impl AffinityApp {
     }
 
     fn set_rules_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        sys::log::write(if enabled { "saved rules turned on" } else { "saved rules turned off; restoring the processes they changed" });
         self.config.rules_enabled = enabled;
         if enabled {
             self.enforced.clear();
@@ -283,9 +357,10 @@ impl AffinityApp {
                 RuleLine { exe: r.exe.clone(), label: parts.join("  ·  ") }
             })
             .collect();
-        let (rules_enabled, autostart) = (self.config.rules_enabled, self.autostart);
+        let (rules_enabled, notify, autostart) = (self.config.rules_enabled, self.config.notify_rules, self.autostart);
+        let update_check = self.config.update_check == Some(true);
         if let Some(tray) = self.tray.as_mut() {
-            tray.set_checks(rules_enabled, autostart);
+            tray.set_checks(rules_enabled, notify, autostart, update_check);
             tray.set_rules(lines);
         }
     }
@@ -320,10 +395,13 @@ impl AffinityApp {
     }
 
     fn on_tray(&mut self, cmd: TrayCmd, cx: &mut Context<Self>) {
+        sys::log::write(&format!("tray: {cmd:?}"));
         match cmd {
             TrayCmd::Show => self.show_window(cx),
             TrayCmd::ToggleRules => self.set_rules_enabled(!self.config.rules_enabled, cx),
             TrayCmd::ToggleAutostart => self.toggle_autostart(cx),
+            TrayCmd::ToggleNotify => self.toggle_notify(cx),
+            TrayCmd::ToggleUpdateCheck => self.set_update_check(self.config.update_check != Some(true), cx),
             TrayCmd::ShowRule(exe) => {
                 self.filter = exe;
                 self.marked = None;
@@ -337,7 +415,223 @@ impl AffinityApp {
         }
     }
 
+    /// A Windows notification that a rule was applied, if they're turned
+    /// on and the rate limits allow it.
+    fn notify_rule(&mut self, exe: &str, text: String) {
+        if !self.config.notify_rules {
+            return;
+        }
+        if !self.notes.allow(exe, std::time::Instant::now()) {
+            return;
+        }
+        let more = std::mem::take(&mut self.notes.held_back);
+        let text = if more > 0 { format!("{text}\n(+{more} more not shown)") } else { text };
+        if let Some(tray) = self.tray.as_ref() {
+            if let Err(e) = tray.notify("Rule applied", &text) {
+                sys::log::write(&format!("couldn't show a notification: {e}"));
+            }
+        }
+    }
+
+    /// Notify for system rules the helper has just applied: a rule whose
+    /// applied process count went up since the last read.
+    fn notify_system_rules(&mut self) {
+        let now: HashMap<String, u32> = self
+            .helper
+            .status
+            .iter()
+            .filter(|s| s.state == sys::State::Applied)
+            .map(|s| (s.path.to_lowercase(), s.detail.parse().unwrap_or(1)))
+            .collect();
+        let Some(before) = self.system_applied.replace(now.clone()) else { return };
+        for (path, count) in now {
+            if before.get(&path).is_some_and(|&b| b >= count) {
+                continue;
+            }
+            let Some(rule) = self.helper.rules.iter().find(|r| r.path.eq_ignore_ascii_case(&path)).cloned() else {
+                continue;
+            };
+            let exe = rule.exe_name().to_string();
+            let what = describe(
+                rule.affinity.map(|m| m as usize),
+                rule.priority.map(from_system_priority),
+                self.system_mask,
+            );
+            self.notify_rule(&exe, format!("System rule for {exe}: {what}"));
+        }
+    }
+
+    fn toggle_notify(&mut self, cx: &mut Context<Self>) {
+        self.config.notify_rules = !self.config.notify_rules;
+        let on = self.config.notify_rules;
+        sys::log::write(if on { "rule notifications turned on" } else { "rule notifications turned off" });
+        match self.config.save() {
+            Ok(()) => self.set_status(
+                if on { "You'll get a notification when a rule is applied" } else { "Rule notifications are off" },
+                false,
+            ),
+            Err(e) => self.set_status(format!("Couldn't save: {e}"), true),
+        }
+        self.sync_tray();
+        cx.notify();
+    }
+
+    // ---------- updates ----------
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    }
+
+    /// The daily check, when it's turned on and a day has passed.
+    fn check_if_due(&mut self, cx: &mut Context<Self>) {
+        const DAY: u64 = 24 * 60 * 60;
+        if self.config.update_check == Some(true) && Self::now_secs().saturating_sub(self.config.last_update_check) >= DAY {
+            self.check_for_updates(false, cx);
+        }
+    }
+
+    /// Ask GitHub for the latest release. `manual`: from the menu, so say
+    /// what happened even when there's nothing new.
+    fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        sys::log::write("checking GitHub for a new version");
+        if manual {
+            self.set_status("Checking for updates…", false);
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async { update::latest() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.update_busy = false;
+                this.config.last_update_check = Self::now_secs();
+                let _ = this.config.save();
+                let current = update::current_version();
+                match result {
+                    Ok(r) if r.version > current => {
+                        sys::log::write(&format!("update available: {}", r.tag));
+                        if manual {
+                            this.status = None;
+                        }
+                        this.update = Some(r);
+                    }
+                    Ok(r) => {
+                        sys::log::write(&format!("up to date (latest release {})", r.tag));
+                        if manual {
+                            this.set_status(format!("Affinity is up to date (v{})", env!("CARGO_PKG_VERSION")), false);
+                        }
+                    }
+                    Err(e) => {
+                        sys::log::write(&format!("update check failed: {e}"));
+                        if manual {
+                            this.set_status(format!("Couldn't check for updates: {e}"), true);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Installed copies (Program Files, with the uninstaller next to them)
+    /// can update themselves; portable ones get a link to the release.
+    fn installed_copy() -> bool {
+        let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) else {
+            return false;
+        };
+        dir.join("unins000.exe").is_file()
+            && sys::install_dir().is_some_and(|d| sys::same_path(&d.display().to_string(), &dir.display().to_string()))
+    }
+
+    /// Download the new installer, check it against SHA256SUMS.txt and run
+    /// it (one UAC prompt). Affinity quits so its files can be replaced; the
+    /// installer starts it again.
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(release) = self.update.clone() else { return };
+        if !Self::installed_copy() {
+            self.open_release_page(cx);
+            return;
+        }
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        sys::log::write(&format!("downloading the {} installer", release.tag));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let (path, hash) = update::download_installer(&release)?;
+                    sys::log::write(&format!("installer saved to {} and matches SHA256SUMS.txt ({hash})", path.display()));
+                    update::run_installer(&path, &hash)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.update_busy = false;
+                match result {
+                    Ok(true) => {
+                        sys::log::write("installer started; quitting so it can replace Affinity");
+                        this.quit(cx);
+                        return;
+                    }
+                    Ok(false) => {
+                        sys::log::write("update cancelled at the UAC prompt");
+                        this.set_status("Update cancelled", false);
+                    }
+                    Err(e) => this.set_status(format!("Couldn't update: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_release_page(&mut self, cx: &mut Context<Self>) {
+        let Some(release) = self.update.as_ref() else { return };
+        if let Err(e) = win::open_link(&release.page()) {
+            self.set_status(format!("Couldn't open the release page: {e}"), true);
+        }
+        cx.notify();
+    }
+
+    fn set_update_check(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.ask_updates = false;
+        self.config.update_check = Some(on);
+        sys::log::write(if on { "daily update check turned on" } else { "daily update check turned off" });
+        if let Err(e) = self.config.save() {
+            self.set_status(format!("Couldn't save: {e}"), true);
+        }
+        self.sync_tray();
+        self.menu_open = false;
+        if on {
+            self.check_if_due(cx);
+        }
+        cx.notify();
+    }
+
+    /// Explorer at `%LOCALAPPDATA%\AffinityTool` (app.log). The system
+    /// helper's own log is next to it in Program Files; its errors name it.
+    fn open_log_folder(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        let dir = sys::log::file().and_then(|f| f.parent().map(Path::to_path_buf));
+        match dir {
+            Some(dir) => {
+                let _ = std::fs::create_dir_all(&dir);
+                if let Err(e) = win::open_folder(&dir) {
+                    self.set_status(format!("Couldn't open {}: {e}", dir.display()), true);
+                }
+            }
+            None => self.set_status("No log folder: LOCALAPPDATA isn't set", true),
+        }
+        cx.notify();
+    }
+
     fn quit(&mut self, cx: &mut Context<Self>) {
+        sys::log::write("quitting");
         // Drop the tray icon first so it doesn't linger in the tray.
         self.tray = None;
         cx.quit();
@@ -354,6 +648,75 @@ impl AffinityApp {
     fn bundled_helper() -> Option<PathBuf> {
         let exe = std::env::current_exe().ok()?.parent()?.join(sys::HELPER_EXE);
         exe.exists().then_some(exe)
+    }
+
+    /// True when the installed helper isn't byte-for-byte the one next to
+    /// Affinity.exe. Compares contents, not version numbers, so a rebuild
+    /// with the same version counts too. Both files are about 400 KB.
+    fn helper_differs(installed: Option<&str>) -> bool {
+        let (Some(bundled), Some(installed)) = (Self::bundled_helper(), installed) else { return false };
+        if sys::same_path(&bundled.display().to_string(), installed) {
+            return false; // the installer's copy: they're the same file
+        }
+        match (std::fs::read(&bundled), std::fs::read(installed)) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => false,
+        }
+    }
+
+    fn refresh_helper(&mut self) {
+        self.helper = sys::HelperState::read();
+        self.helper_outdated = self.helper.installed && Self::helper_differs(self.helper.exe.as_deref());
+        if self.helper_outdated {
+            sys::log::write("the installed system helper differs from the one next to Affinity.exe");
+        }
+    }
+
+    /// With the helper set to run only while Affinity runs, start its task
+    /// whenever it isn't running: at startup, and if it stops while Affinity
+    /// is open. No UAC prompt: the task lets logged-on users run it (and
+    /// nothing more). At most every 30 seconds.
+    fn maybe_start_helper(&mut self, cx: &mut Context<Self>) {
+        const RETRY: Duration = Duration::from_secs(30);
+        if !self.helper.installed || self.helper.mode != sys::Mode::WithApp || self.helper.running || self.helper_busy {
+            return;
+        }
+        if self.helper_start.as_ref().is_some_and(|(at, _)| at.elapsed() < RETRY) {
+            return;
+        }
+        self.helper_start = Some((std::time::Instant::now(), None));
+        sys::log::write("starting the system helper's task (it runs only while Affinity runs)");
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async { sys::task::start() }).await;
+            if let Err(e) = &result {
+                sys::log::write(&format!("couldn't start the helper's task: {e}"));
+            }
+            let _ = this.update(cx, |this, cx| {
+                if let Some((_, error)) = this.helper_start.as_mut() {
+                    *error = result.err();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Switch the helper between running only while Affinity runs and
+    /// running from boot (UAC prompt, like a rule change).
+    fn set_helper_mode(&mut self, mode: sys::Mode, cx: &mut Context<Self>) {
+        let Some(exe) = self.helper.exe.clone() else { return };
+        let done = match mode {
+            sys::Mode::WithApp => "The helper now runs only while Affinity runs",
+            sys::Mode::Always => "The helper now runs from boot",
+        };
+        self.run_helper(PathBuf::from(exe), vec!["set-mode".into(), mode.as_str().into()], done, cx);
+    }
+
+    /// Install the helper next to Affinity.exe over the installed one,
+    /// keeping the system rules.
+    fn update_helper(&mut self, cx: &mut Context<Self>) {
+        let Some(exe) = Self::bundled_helper() else { return };
+        self.run_helper(exe, vec!["install".into()], "System helper updated. Your system rules are kept.", cx);
     }
 
     /// Run a helper command through a UAC prompt, off the UI thread, then
@@ -378,7 +741,7 @@ impl AffinityApp {
             });
             let _ = this.update(cx, |this, cx| {
                 this.helper_busy = false;
-                this.helper = sys::HelperState::read();
+                this.refresh_helper();
                 match result {
                     Ok(None) => this.set_status("Cancelled at the administrator prompt", false),
                     Ok(Some(0)) => this.set_status(done, false),
@@ -481,6 +844,7 @@ impl AffinityApp {
             .procs
             .iter()
             .enumerate()
+            .filter(|(_, p)| !self.rules_only || self.has_rule(&p.name))
             .filter(|(_, p)| {
                 needle.is_empty()
                     || p.name.to_lowercase().contains(&needle)
@@ -488,6 +852,17 @@ impl AffinityApp {
             })
             .map(|(i, _)| i)
             .collect();
+    }
+
+    /// A saved rule, or a system rule for an exe of this name.
+    fn has_rule(&self, exe: &str) -> bool {
+        self.config.rule_for(exe).is_some() || self.helper.rules.iter().any(|r| r.exe_name().eq_ignore_ascii_case(exe))
+    }
+
+    fn toggle_rules_only(&mut self, cx: &mut Context<Self>) {
+        self.rules_only = !self.rules_only;
+        self.refilter();
+        cx.notify();
     }
 
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -537,6 +912,10 @@ impl AffinityApp {
                     p.affinity = Some(self.edit_mask);
                     p.priority = self.edit_priority.or(p.priority);
                 }
+                sys::log::write(&format!(
+                    "applied by hand: {name} (pid {pid}): {}",
+                    describe(Some(self.edit_mask), self.edit_priority, self.system_mask)
+                ));
                 self.set_status(format!("Applied to {name} ({pid})"), false);
             }
             Err(e) => self.set_status(format!("{name}: {e}"), true),
@@ -553,6 +932,7 @@ impl AffinityApp {
             self.enforced.insert(pid, earlier.or(original));
             match self.config.save() {
                 Ok(()) if result.is_ok() => {
+                    sys::log::write(&format!("rule saved for {name}"));
                     self.set_status(format!("Applied and saved rule for {name}"), false)
                 }
                 Ok(()) => {}
@@ -572,6 +952,7 @@ impl AffinityApp {
         if let Err(e) = self.config.save() {
             self.set_status(format!("Couldn't save: {e}"), true);
         } else {
+            sys::log::write(&format!("rule removed for {exe}"));
             self.set_status(format!("Removed rule for {exe}"), false);
         }
         self.sync_tray();
@@ -583,6 +964,7 @@ impl AffinityApp {
         match config::set_autostart(want) {
             Ok(()) => {
                 self.autostart = want;
+                sys::log::write(if want { "start with Windows turned on" } else { "start with Windows turned off" });
                 self.set_status(
                     if want { "Will start in the tray with Windows" } else { "Removed from startup" },
                     false,
@@ -737,6 +1119,10 @@ impl AffinityApp {
                             .child(format!("{} / {}", self.visible.len(), self.procs.len())),
                     ),
             )
+            .child(
+                chip("rules-only", "Rules only", self.rules_only, cx.listener(|this, _, _, cx| this.toggle_rules_only(cx)))
+                    .py(px(7.)),
+            )
             .when(self.elevated, |d| {
                 d.child(
                     div()
@@ -775,6 +1161,66 @@ impl AffinityApp {
                     }))
                     .children((0..3).map(|_| div().w(px(14.)).h(px(2.)).rounded_sm().bg(rgb(TEXT)))),
             )
+    }
+
+    /// Under the toolbar: the one-time question about update checks, then
+    /// a notice when a newer version is out.
+    fn render_update_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let bar = || {
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_2()
+                .bg(rgb(SURFACE))
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .text_sm()
+        };
+        let small = |b: Stateful<Div>| b.px_3().py_1().text_xs();
+        if self.ask_updates {
+            return Some(
+                bar()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child("Check for updates once a day? Affinity asks GitHub whether a new version is out. It sends nothing about you or this PC."),
+                    )
+                    .child(small(button("updates-yes", "Check daily", true, cx.listener(|this, _, _, cx| this.set_update_check(true, cx)))))
+                    .child(small(button("updates-no", "No thanks", false, cx.listener(|this, _, _, cx| this.set_update_check(false, cx))))),
+            );
+        }
+        let release = self.update.as_ref()?;
+        let installed = Self::installed_copy();
+        let text = if self.update_busy {
+            format!("Downloading Affinity {} and checking it against the release's SHA-256 list…", release.tag)
+        } else {
+            format!("Affinity {} is available. You have v{}.", release.tag, env!("CARGO_PKG_VERSION"))
+        };
+        let mut row = bar().child(div().flex_1().text_color(rgb(OK)).child(text));
+        if !self.update_busy {
+            row = row
+                .child(small(button(
+                    "update-install",
+                    if installed { "Install update" } else { "Download" },
+                    true,
+                    cx.listener(|this, _, _, cx| this.install_update(cx)),
+                )))
+                .when(installed, |r| {
+                    r.child(small(button("update-notes", "What's new", false, cx.listener(|this, _, _, cx| this.open_release_page(cx)))))
+                })
+                .child(small(button(
+                    "update-later",
+                    "Later",
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.update = None;
+                        cx.notify();
+                    }),
+                )));
+        }
+        Some(row)
     }
 
     fn render_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -816,6 +1262,20 @@ impl AffinityApp {
                 item("menu-hide", "Hide to tray", "")
                     .on_click(cx.listener(|this, _, _, cx| this.hide_to_tray(cx))),
             )
+            .child(
+                item("menu-logs", "Open log folder", "")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_log_folder(cx))),
+            )
+            .child(div().my_1().h(px(1.)).bg(rgb(BORDER)))
+            .child(item("menu-update-now", "Check for updates", "").on_click(cx.listener(|this, _, _, cx| {
+                this.menu_open = false;
+                this.check_for_updates(true, cx);
+            })))
+            .child({
+                let on = self.config.update_check == Some(true);
+                item("menu-update-daily", "Check for updates daily", if on { "On" } else { "Off" })
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_update_check(!on, cx)))
+            })
             .child(div().my_1().h(px(1.)).bg(rgb(BORDER)))
             .child(
                 item("menu-quit", "Quit", "Stops rules")
@@ -848,6 +1308,17 @@ impl AffinityApp {
                         let p = &this.procs[ix];
                         let is_sel = selected_pid == Some(p.pid);
                         let has_rule = this.config.rule_for(&p.name).is_some();
+                        // A system rule for this exe name: Some(true) if the
+                        // helper reports it applied, Some(false) if not (yet).
+                        let system_rule = this
+                            .helper
+                            .rules
+                            .iter()
+                            .find(|r| r.exe_name().eq_ignore_ascii_case(&p.name))
+                            .map(|r| {
+                                this.helper.running
+                                    && this.helper.status_for(&r.path).is_some_and(|s| s.state == sys::State::Applied)
+                            });
                         let dim = p.priority.is_none();
                         Some(
                             div()
@@ -880,6 +1351,18 @@ impl AffinityApp {
                                                     .bg(rgb(0x24406e))
                                                     .text_color(rgb(0xa9c8ff))
                                                     .child("rule"),
+                                            )
+                                        })
+                                        .when_some(system_rule, |d, applied| {
+                                            let (bg, fg) = if applied { (0x1f4d36, 0x8fe3b0) } else { (0x4a3d1c, 0xe6c87a) };
+                                            d.child(
+                                                div()
+                                                    .text_xs()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .bg(rgb(bg))
+                                                    .text_color(rgb(fg))
+                                                    .child(if applied { "system rule" } else { "system rule · not applied" }),
                                             )
                                         }),
                                 )
@@ -1110,19 +1593,57 @@ impl AffinityApp {
             ))
         } else {
             let version = self.helper.version.clone().unwrap_or_else(|| "?".into());
+            let with_app = self.helper.mode == sys::Mode::WithApp;
             let state = if self.helper_busy {
                 note("Waiting for administrator approval…".into(), MUTED)
             } else if self.helper.running {
                 note(format!("Helper running as SYSTEM · v{version}"), OK)
+            } else if with_app {
+                match self.helper_start.as_ref().and_then(|(_, e)| e.as_ref()) {
+                    Some(e) => note(format!("Couldn't start the helper: {e}"), ERROR),
+                    None => note("Starting the helper…".into(), MUTED),
+                }
             } else {
                 note("Helper installed but not running. It starts with Windows.".into(), WARN)
             };
-            let mut col = div().flex().flex_col().gap_1().child(state);
-            if self.helper.version.as_deref() != Some(sys::VERSION) {
-                col = col.child(note(
-                    format!("The helper is v{version} and Affinity is v{}: turn the helper off and on to update it.", sys::VERSION),
-                    WARN,
-                ));
+            let mode_toggle = checkbox(
+                "helper-with-app",
+                "Run the helper only while Affinity runs",
+                with_app,
+                cx.listener(move |this, _, _, cx| {
+                    let next = if with_app { sys::Mode::Always } else { sys::Mode::WithApp };
+                    this.set_helper_mode(next, cx)
+                }),
+            );
+            let mode_note = note(
+                if with_app {
+                    "System rules apply while Affinity is open, including in the tray. The helper stops a few \
+                     seconds after you quit Affinity; processes keep the cores it set."
+                } else {
+                    "System rules apply from boot, before anyone logs on, whether or not Affinity is open."
+                }
+                .into(),
+                MUTED,
+            );
+            let mut col = div().flex().flex_col().gap_1().child(state).child(mode_toggle).child(mode_note);
+            let version_differs = self.helper.version.as_deref() != Some(sys::VERSION);
+            if (self.helper_outdated || version_differs) && !self.helper_busy {
+                let text = if version_differs {
+                    format!("The helper is v{version} and Affinity is v{}.", sys::VERSION)
+                } else {
+                    "The installed helper differs from the one that came with this Affinity.".to_string()
+                };
+                col = col.child(note(text, WARN));
+                if Self::bundled_helper().is_some() {
+                    col = col.child(
+                        div().flex().child(
+                            button("update-helper", "Update helper", false, cx.listener(|this, _, _, cx| this.update_helper(cx)))
+                                .px_2()
+                                .py_1()
+                                .text_xs(),
+                        ),
+                    );
+                }
             }
             if self.helper.rules.is_empty() {
                 col = col.child(note(
@@ -1248,12 +1769,23 @@ impl AffinityApp {
                     .text_color(rgb(MUTED))
                     .child(format!("SAVED RULES ({})", self.config.rules.len())),
             )
-            .child(checkbox(
-                "rules-enabled",
-                "Apply rules",
-                self.config.rules_enabled,
-                cx.listener(|this, _, _, cx| this.set_rules_enabled(!this.config.rules_enabled, cx)),
-            ));
+            .child(
+                div()
+                    .flex()
+                    .gap_4()
+                    .child(checkbox(
+                        "notify-rules",
+                        "Notify",
+                        self.config.notify_rules,
+                        cx.listener(|this, _, _, cx| this.toggle_notify(cx)),
+                    ))
+                    .child(checkbox(
+                        "rules-enabled",
+                        "Apply rules",
+                        self.config.rules_enabled,
+                        cx.listener(|this, _, _, cx| this.set_rules_enabled(!this.config.rules_enabled, cx)),
+                    )),
+            );
         div().flex().flex_col().gap_2().child(header).child(body)
     }
 }
@@ -1352,6 +1884,7 @@ impl Render for AffinityApp {
             .font_family("Segoe UI")
             .relative()
             .child(self.render_toolbar(cx))
+            .when_some(self.render_update_bar(cx), |root, bar| root.child(bar))
             .child(
                 div()
                     .flex_1()
@@ -1380,6 +1913,48 @@ impl Render for AffinityApp {
             })
             .when_some(self.about, |root, tab| root.child(self.render_about(tab, cx)))
     }
+}
+
+/// Keeps rule notifications from flooding the notification centre when a
+/// program restarts in a loop: each program at most once a minute, and at
+/// most `PER_MINUTE` in all. Held-back ones are counted into the next.
+#[derive(Default)]
+struct Notes {
+    per_exe: HashMap<String, std::time::Instant>,
+    recent: std::collections::VecDeque<std::time::Instant>,
+    held_back: u32,
+}
+
+impl Notes {
+    const PER_EXE: Duration = Duration::from_secs(60);
+    const PER_MINUTE: usize = 3;
+
+    /// Whether to show a notification for `exe` now.
+    fn allow(&mut self, exe: &str, now: std::time::Instant) -> bool {
+        let minute = Duration::from_secs(60);
+        self.recent.retain(|t| now.duration_since(*t) < minute);
+        self.per_exe.retain(|_, t| now.duration_since(*t) < Self::PER_EXE);
+        let key = exe.to_lowercase();
+        if self.per_exe.contains_key(&key) || self.recent.len() >= Self::PER_MINUTE {
+            self.held_back += 1;
+            return false;
+        }
+        self.per_exe.insert(key, now);
+        self.recent.push_back(now);
+        true
+    }
+}
+
+/// "cores 0-3, High", for logs and notifications.
+fn describe(mask: Option<usize>, priority: Option<Priority>, system: usize) -> String {
+    let mut parts = Vec::new();
+    if let Some(m) = mask {
+        parts.push(format!("cores {}", proc::format_mask(m, system)));
+    }
+    if let Some(p) = priority {
+        parts.push(p.label().to_string());
+    }
+    if parts.is_empty() { "no change".into() } else { parts.join(", ") }
 }
 
 /// System rules have no Realtime (see `affinity_helper::Priority`).
@@ -1502,6 +2077,10 @@ fn main() {
     if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
         sys::log::set_file(PathBuf::from(dir).join("AffinityTool").join("app.log"));
     }
+    // Tells a system helper set to run only while Affinity runs that we do.
+    if let Err(e) = sys::presence::hold() {
+        sys::log::write(&format!("couldn't create the running marker: {e}"));
+    }
     if let Err(e) = win::drop_unneeded_privileges() {
         sys::log::write(&format!("couldn't drop privileges: {e}"));
     }
@@ -1513,10 +2092,14 @@ fn main() {
 
     // A second launch just asks the running instance to show its window.
     let win::Instance::First(show_signal) = win::claim_single_instance() else {
+        sys::log::write("Affinity is already running; asked it to show its window, exiting");
         return;
     };
     // Launched at login: start hidden in the tray.
     let start_hidden = std::env::args().any(|a| a == config::MINIMIZED_ARG);
+    if start_hidden {
+        sys::log::write("started hidden in the tray (launched at logon)");
+    }
 
     gpui_platform::application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(980.), px(640.)), cx);
@@ -1559,4 +2142,34 @@ fn main() {
             cx.activate(true);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn notifications_are_rate_limited() {
+        let mut n = Notes::default();
+        let t = Instant::now();
+        // Each program at most once a minute.
+        assert!(n.allow("game.exe", t));
+        assert!(!n.allow("GAME.EXE", t + Duration::from_secs(10)));
+        assert!(n.allow("game.exe", t + Duration::from_secs(61)));
+        // At most three a minute in all; held-back ones are counted.
+        let mut n = Notes::default();
+        assert!(n.allow("a.exe", t));
+        assert!(n.allow("b.exe", t));
+        assert!(n.allow("c.exe", t));
+        assert!(!n.allow("d.exe", t));
+        assert_eq!(n.held_back, 1);
+        assert!(n.allow("d.exe", t + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn describes_cores_and_priority() {
+        assert_eq!(describe(Some(0b1111), Some(Priority::High), 0xffff), "cores 0-3, High");
+        assert_eq!(describe(None, None, 0xffff), "no change");
+    }
 }

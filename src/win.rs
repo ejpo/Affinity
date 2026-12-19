@@ -252,6 +252,68 @@ pub fn run_elevated(exe: &Path, args: &[String]) -> Result<Option<u32>, String> 
     }
 }
 
+/// Start `exe` as administrator (the UAC prompt) without waiting for it.
+/// `Ok(false)` if the user said no at the prompt.
+pub fn run_elevated_nowait(exe: &Path, args: &[String]) -> Result<bool, String> {
+    let _com = Com::init();
+    let file = HSTRING::from(exe.as_os_str());
+    let params = HSTRING::from(args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" "));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_SHOW.0,
+        ..Default::default()
+    };
+    match unsafe { ShellExecuteExW(&mut info) } {
+        Ok(()) => {
+            if !info.hProcess.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(info.hProcess);
+                }
+            }
+            Ok(true)
+        }
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(false),
+        Err(e) => Err(e.message()),
+    }
+}
+
+/// Open an https link in the default browser.
+pub fn open_link(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("not an https link".into());
+    }
+    let _com = Com::init();
+    let file = HSTRING::from(url);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOW.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| e.message())
+}
+
+/// Open a folder in Explorer.
+pub fn open_folder(dir: &Path) -> Result<(), String> {
+    let _com = Com::init();
+    let file = HSTRING::from(dir.as_os_str());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: w!("explore"),
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOW.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| e.message())
+}
+
 /// Quote one argument the way the C runtime (and Rust's `std::env::args`)
 /// splits a command line.
 fn quote_arg(arg: &str) -> String {

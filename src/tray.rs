@@ -11,6 +11,8 @@ pub enum TrayCmd {
     Show,
     ToggleRules,
     ToggleAutostart,
+    ToggleNotify,
+    ToggleUpdateCheck,
     /// Open the window filtered to this exe.
     ShowRule(String),
     Quit,
@@ -19,6 +21,8 @@ pub enum TrayCmd {
 const ID_OPEN: &str = "open";
 const ID_RULES: &str = "rules-enabled";
 const ID_AUTOSTART: &str = "autostart";
+const ID_NOTIFY: &str = "notify";
+const ID_UPDATES: &str = "update-check";
 const ID_QUIT: &str = "quit";
 const RULE_PREFIX: &str = "rule:";
 
@@ -33,6 +37,11 @@ pub struct Tray {
     _icon: TrayIcon,
     rules_enabled: CheckMenuItem,
     autostart: CheckMenuItem,
+    notify: CheckMenuItem,
+    updates: CheckMenuItem,
+    /// The icon's id in Shell_NotifyIcon calls, found at startup (see
+    /// `find_icon_id`); `None` if it couldn't be found.
+    icon_id: Option<u32>,
     rules: Submenu,
     shown_rules: Vec<RuleLine>,
 }
@@ -42,13 +51,17 @@ impl Tray {
     /// GPUI's message loop.
     pub fn new(
         rules_enabled: bool,
+        notify: bool,
         autostart: bool,
+        update_check: bool,
         send: async_channel::Sender<TrayCmd>,
     ) -> Result<Self, String> {
         let open = MenuItem::with_id(ID_OPEN, "Open Affinity", true, None);
         let rules_enabled = CheckMenuItem::with_id(ID_RULES, "Apply saved rules", true, rules_enabled, None);
         let rules = Submenu::new("Saved rules", true);
+        let notify = CheckMenuItem::with_id(ID_NOTIFY, "Notify when rules apply", true, notify, None);
         let autostart = CheckMenuItem::with_id(ID_AUTOSTART, "Start with Windows", true, autostart, None);
+        let updates = CheckMenuItem::with_id(ID_UPDATES, "Check for updates daily", true, update_check, None);
         let quit = MenuItem::with_id(ID_QUIT, "Quit", true, None);
 
         let menu = Menu::new();
@@ -57,8 +70,10 @@ impl Tray {
             &PredefinedMenuItem::separator(),
             &rules_enabled,
             &rules,
+            &notify,
             &PredefinedMenuItem::separator(),
             &autostart,
+            &updates,
             &PredefinedMenuItem::separator(),
             &quit,
         ])
@@ -81,6 +96,8 @@ impl Tray {
                 ID_OPEN => TrayCmd::Show,
                 ID_RULES => TrayCmd::ToggleRules,
                 ID_AUTOSTART => TrayCmd::ToggleAutostart,
+                ID_NOTIFY => TrayCmd::ToggleNotify,
+                ID_UPDATES => TrayCmd::ToggleUpdateCheck,
                 ID_QUIT => TrayCmd::Quit,
                 _ => match id.strip_prefix(RULE_PREFIX) {
                     Some(exe) => TrayCmd::ShowRule(exe.to_string()),
@@ -100,15 +117,52 @@ impl Tray {
             }
         }));
 
-        let mut this = Self { _icon: tray, rules_enabled, autostart, rules, shown_rules: Vec::new() };
+        let icon_id = find_icon_id(tray.window_handle());
+        if icon_id.is_none() {
+            affinity_helper::log::write("couldn't find the tray icon's id; notifications won't show");
+        }
+        let mut this = Self { _icon: tray, rules_enabled, autostart, notify, updates, icon_id, rules, shown_rules: Vec::new() };
         this.set_rules(Vec::new());
         Ok(this)
     }
 
-    pub fn set_checks(&self, rules_enabled: bool, autostart: bool) {
+    /// Show a Windows notification from the tray icon (Windows 10 and 11
+    /// show tray balloons as ordinary notifications, named after the exe's
+    /// FileDescription). Silent, and held back during Do Not Disturb.
+    pub fn notify(&self, title: &str, text: &str) -> Result<(), String> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Shell::{
+            NIF_INFO, NIIF_NONE, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME, NIM_MODIFY, NOTIFYICONDATAW,
+            Shell_NotifyIconW,
+        };
+        fn fill<const N: usize>(dst: &mut [u16; N], s: &str) {
+            for (d, c) in dst.iter_mut().take(N - 1).zip(s.encode_utf16()) {
+                *d = c;
+            }
+        }
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(self._icon.window_handle()),
+            uID: self.icon_id.ok_or("couldn't find the tray icon")?,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_NONE | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME,
+            ..Default::default()
+        };
+        fill(&mut nid.szInfoTitle, title);
+        fill(&mut nid.szInfo, text);
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool() {
+            Ok(())
+        } else {
+            Err("Windows didn't accept the notification".into())
+        }
+    }
+
+    pub fn set_checks(&self, rules_enabled: bool, notify: bool, autostart: bool, update_check: bool) {
         // Windows toggles the check itself on click; re-assert the real state.
         self.rules_enabled.set_checked(rules_enabled);
         self.autostart.set_checked(autostart);
+        self.notify.set_checked(notify);
+        self.updates.set_checked(update_check);
     }
 
     /// Rebuild the rules submenu, only when its contents actually changed.
@@ -127,4 +181,23 @@ impl Tray {
         self.rules.set_text(format!("Saved rules ({})", lines.len()));
         self.shown_rules = lines;
     }
+}
+
+/// tray-icon doesn't expose the id it registered the icon under, and its
+/// numbering is internal (it starts at 1 but also uses the counter for
+/// names). Each icon has its own window, so ask Windows: a modify that
+/// changes nothing succeeds only for the id that window really has.
+fn find_icon_id(hwnd: *mut std::ffi::c_void) -> Option<u32> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{NIM_MODIFY, NOTIFY_ICON_DATA_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW};
+    (1..=64).find(|&id| {
+        let nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(hwnd),
+            uID: id,
+            uFlags: NOTIFY_ICON_DATA_FLAGS(0),
+            ..Default::default()
+        };
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool()
+    })
 }

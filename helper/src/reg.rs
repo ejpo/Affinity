@@ -19,6 +19,8 @@ pub const VALUE_STATUS: &str = "Status";
 pub const VALUE_HEARTBEAT: &str = "Heartbeat";
 /// REG_SZ: version of the installed helper.
 pub const VALUE_VERSION: &str = "HelperVersion";
+/// REG_SZ: `Mode::as_str`: run only while Affinity runs, or always.
+pub const VALUE_MODE: &str = "Mode";
 /// REG_SZ: full path of the installed helper exe.
 pub const VALUE_EXE: &str = "HelperPath";
 

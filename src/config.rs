@@ -29,6 +29,16 @@ pub struct Config {
     /// Master switch for applying saved rules (toggled from the tray).
     #[serde(default = "yes")]
     pub rules_enabled: bool,
+    /// A Windows notification each time a rule is applied. Off by default.
+    #[serde(default)]
+    pub notify_rules: bool,
+    /// Check GitHub once a day for a new version. `None` until the user has
+    /// been asked, which happens the first time Affinity opens.
+    #[serde(default)]
+    pub update_check: Option<bool>,
+    /// When the last update check ran, in seconds since 1970.
+    #[serde(default)]
+    pub last_update_check: u64,
     pub rules: Vec<Rule>,
 }
 
@@ -38,7 +48,7 @@ fn yes() -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { rules_enabled: true, rules: Vec::new() }
+        Self { rules_enabled: true, notify_rules: false, update_check: None, last_update_check: 0, rules: Vec::new() }
     }
 }
 
