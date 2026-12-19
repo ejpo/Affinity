@@ -252,6 +252,21 @@ pub fn run_elevated(exe: &Path, args: &[String]) -> Result<Option<u32>, String> 
     }
 }
 
+/// Open a folder in Explorer.
+pub fn open_folder(dir: &Path) -> Result<(), String> {
+    let _com = Com::init();
+    let file = HSTRING::from(dir.as_os_str());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: w!("explore"),
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOW.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| e.message())
+}
+
 /// Quote one argument the way the C runtime (and Rust's `std::env::args`)
 /// splits a command line.
 fn quote_arg(arg: &str) -> String {

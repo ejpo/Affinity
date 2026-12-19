@@ -8,7 +8,7 @@ mod win;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
@@ -120,6 +120,7 @@ impl AffinityApp {
         let show_tx = tx.clone();
         std::thread::spawn(move || {
             while show_signal.wait() {
+                sys::log::write("a second launch asked this copy to show its window");
                 if show_tx.send_blocking(TrayCmd::Show).is_err() {
                     break;
                 }
@@ -211,11 +212,13 @@ impl AffinityApp {
                 // Recorded even on failure so a protected process isn't retried forever.
                 match proc::apply(p.pid, mask, rule.priority) {
                     Ok(()) => {
+                        sys::log::write(&format!("rule applied: {} (pid {}): {}", p.name, p.pid, describe(mask, rule.priority, self.system_mask)));
                         p.affinity = mask.or(p.affinity);
                         p.priority = rule.priority.or(p.priority);
                         self.enforced.insert(p.pid, Some(original));
                     }
                     Err(e) => {
+                        sys::log::write(&format!("rule failed: {} (pid {}): {e}", p.name, p.pid));
                         self.failed.insert(p.pid, (p.name.clone(), e));
                         self.enforced.insert(p.pid, None);
                     }
@@ -238,6 +241,7 @@ impl AffinityApp {
     }
 
     fn set_rules_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        sys::log::write(if enabled { "saved rules turned on" } else { "saved rules turned off; restoring the processes they changed" });
         self.config.rules_enabled = enabled;
         if enabled {
             self.enforced.clear();
@@ -331,6 +335,7 @@ impl AffinityApp {
     }
 
     fn on_tray(&mut self, cmd: TrayCmd, cx: &mut Context<Self>) {
+        sys::log::write(&format!("tray: {cmd:?}"));
         match cmd {
             TrayCmd::Show => self.show_window(cx),
             TrayCmd::ToggleRules => self.set_rules_enabled(!self.config.rules_enabled, cx),
@@ -348,7 +353,25 @@ impl AffinityApp {
         }
     }
 
+    /// Explorer at `%LOCALAPPDATA%\AffinityTool` (app.log). The system
+    /// helper's own log is next to it in Program Files; its errors name it.
+    fn open_log_folder(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        let dir = sys::log::file().and_then(|f| f.parent().map(Path::to_path_buf));
+        match dir {
+            Some(dir) => {
+                let _ = std::fs::create_dir_all(&dir);
+                if let Err(e) = win::open_folder(&dir) {
+                    self.set_status(format!("Couldn't open {}: {e}", dir.display()), true);
+                }
+            }
+            None => self.set_status("No log folder: LOCALAPPDATA isn't set", true),
+        }
+        cx.notify();
+    }
+
     fn quit(&mut self, cx: &mut Context<Self>) {
+        sys::log::write("quitting");
         // Drop the tray icon first so it doesn't linger in the tray.
         self.tray = None;
         cx.quit();
@@ -617,6 +640,10 @@ impl AffinityApp {
                     p.affinity = Some(self.edit_mask);
                     p.priority = self.edit_priority.or(p.priority);
                 }
+                sys::log::write(&format!(
+                    "applied by hand: {name} (pid {pid}): {}",
+                    describe(Some(self.edit_mask), self.edit_priority, self.system_mask)
+                ));
                 self.set_status(format!("Applied to {name} ({pid})"), false);
             }
             Err(e) => self.set_status(format!("{name}: {e}"), true),
@@ -633,6 +660,7 @@ impl AffinityApp {
             self.enforced.insert(pid, earlier.or(original));
             match self.config.save() {
                 Ok(()) if result.is_ok() => {
+                    sys::log::write(&format!("rule saved for {name}"));
                     self.set_status(format!("Applied and saved rule for {name}"), false)
                 }
                 Ok(()) => {}
@@ -652,6 +680,7 @@ impl AffinityApp {
         if let Err(e) = self.config.save() {
             self.set_status(format!("Couldn't save: {e}"), true);
         } else {
+            sys::log::write(&format!("rule removed for {exe}"));
             self.set_status(format!("Removed rule for {exe}"), false);
         }
         self.sync_tray();
@@ -663,6 +692,7 @@ impl AffinityApp {
         match config::set_autostart(want) {
             Ok(()) => {
                 self.autostart = want;
+                sys::log::write(if want { "start with Windows turned on" } else { "start with Windows turned off" });
                 self.set_status(
                     if want { "Will start in the tray with Windows" } else { "Removed from startup" },
                     false,
@@ -895,6 +925,10 @@ impl AffinityApp {
             .child(
                 item("menu-hide", "Hide to tray", "")
                     .on_click(cx.listener(|this, _, _, cx| this.hide_to_tray(cx))),
+            )
+            .child(
+                item("menu-logs", "Open log folder", "")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_log_folder(cx))),
             )
             .child(div().my_1().h(px(1.)).bg(rgb(BORDER)))
             .child(
@@ -1501,6 +1535,18 @@ impl Render for AffinityApp {
 }
 
 /// System rules have no Realtime (see `affinity_helper::Priority`).
+/// "cores 0-3, High", for logs and notifications.
+fn describe(mask: Option<usize>, priority: Option<Priority>, system: usize) -> String {
+    let mut parts = Vec::new();
+    if let Some(m) = mask {
+        parts.push(format!("cores {}", proc::format_mask(m, system)));
+    }
+    if let Some(p) = priority {
+        parts.push(p.label().to_string());
+    }
+    if parts.is_empty() { "no change".into() } else { parts.join(", ") }
+}
+
 fn to_system_priority(p: Priority) -> Option<sys::Priority> {
     Some(match p {
         Priority::Idle => sys::Priority::Idle,
@@ -1635,10 +1681,14 @@ fn main() {
 
     // A second launch just asks the running instance to show its window.
     let win::Instance::First(show_signal) = win::claim_single_instance() else {
+        sys::log::write("Affinity is already running; asked it to show its window, exiting");
         return;
     };
     // Launched at login: start hidden in the tray.
     let start_hidden = std::env::args().any(|a| a == config::MINIMIZED_ARG);
+    if start_hidden {
+        sys::log::write("started hidden in the tray (launched at logon)");
+    }
 
     gpui_platform::application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(980.), px(640.)), cx);

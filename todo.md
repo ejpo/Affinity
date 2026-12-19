@@ -58,7 +58,7 @@ Decisions (Ethan, 2026-12-19):
     Affinity running.
   - **Status in the app:** "Helper stopped (starts with Affinity)" rather
     than looking broken.
-- [ ] **Logging across the app** (beyond the helper diagnostics):
+- [x] **Logging across the app** (beyond the helper diagnostics):
   - rules applied and failed;
   - startup, tray and single-instance events;
   - errors that today only show briefly in the status line.

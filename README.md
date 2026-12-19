@@ -54,7 +54,7 @@ Services such as `audiodg.exe` (the Windows audio engine, run by LOCAL SERVICE) 
 
 ### Logs
 - **`C:\Program Files\AffinityTool\helper.log`:** what the system helper did: each install, uninstall and rule change, the privileges it kept, and the result for every process a system rule matched, with the reason when something failed. Only administrators can change it; anyone can read it. The helper only writes there after checking that only administrators can change the folder.
-- **`%LOCALAPPDATA%\AffinityTool\app.log`:** the app's side: startup, each helper command it ran through a UAC prompt with how the prompt was answered and the exit code, and any error shown in the window.
+- **`%LOCALAPPDATA%\AffinityTool\app.log`:** the app's side: startup (including starts hidden at logon and second launches), each saved rule applied or failed with the cores and priority, changes made by hand, rules saved and removed, saved rules turned on or off, tray menu commands, the startup setting, each helper command it ran through a UAC prompt with how the prompt was answered and the exit code, and any error shown in the window. **☰ → Open log folder** opens it.
 
 Each log is moved to `*.old.log` once it passes 512 KB, so together they never take more than about 2 MB.
 
