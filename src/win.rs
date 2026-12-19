@@ -1,18 +1,39 @@
-//! Small Win32 helpers: hide the GPUI window for tray behaviour, and the
-//! single-instance guard.
+//! Small Win32 helpers: hide the GPUI window for tray behaviour, the
+//! single-instance guard, and elevation (administrator) support.
+
+use std::time::{Duration, Instant};
 
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE,
+    HLOCAL, HWND, LUID, LocalFree,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeNameW, LookupPrivilegeValueW,
+    PSECURITY_DESCRIPTOR, SE_CHANGE_NOTIFY_NAME, SE_INC_BASE_PRIORITY_NAME, SE_PRIVILEGE_REMOVED,
+    SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenPrivileges, TokenUser,
+};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
-    CreateEventW, INFINITE, SetEvent, WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, SetEvent, WaitForSingleObject,
 };
+use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, IsIconic, IsWindowVisible, SW_HIDE, SW_SHOW, ShowWindow,
+    ASFW_ANY, AllowSetForegroundWindow, IsIconic, IsWindowVisible, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
+    ShowWindow,
 };
-use windows::core::w;
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 pub const WINDOW_TITLE: &str = "Affinity";
+
+/// Passed to the elevated copy started by "Restart as administrator": wait
+/// for this (exiting) instance to let go of the single-instance event.
+pub const REPLACE_ARG: &str = "--replace";
 
 /// Raw HWND, stored as an integer so it can live in plain app state.
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +69,197 @@ impl Hwnd {
     }
 }
 
+// ---------- elevation ----------
+
+/// This process's access token, closed on drop.
+struct Token(HANDLE);
+
+impl Token {
+    fn open(access: windows::Win32::Security::TOKEN_ACCESS_MASK) -> Option<Self> {
+        let mut token = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) }.ok()?;
+        Some(Self(token))
+    }
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// True when running with an elevated (administrator) token.
+pub fn is_elevated() -> bool {
+    let Some(token) = Token::open(TOKEN_QUERY) else { return false };
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut len = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    }
+    .is_ok();
+    ok && elevation.TokenIsElevated != 0
+}
+
+/// Privileges Affinity may use. Everything else is removed from the token at
+/// startup (see `drop_unneeded_privileges`).
+const KEEP_PRIVILEGES: [PCWSTR; 2] = [
+    // Raising a process to Realtime priority.
+    SE_INC_BASE_PRIORITY_NAME,
+    // Path traversal; Windows expects every token to have it.
+    SE_CHANGE_NOTIFY_NAME,
+];
+
+/// Permanently remove every privilege from this process's token except
+/// `KEEP_PRIVILEGES`. Matters when elevated: an admin token holds powerful
+/// privileges such as SeDebugPrivilege (open any process with full access),
+/// SeTakeOwnershipPrivilege and SeLoadDriverPrivilege, switched off but
+/// available to any code running in the process. Removed privileges can't be
+/// switched back on. Returns how many were removed.
+pub fn drop_unneeded_privileges() -> Result<usize, String> {
+    let token = Token::open(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY).ok_or("couldn't open process token")?;
+    unsafe {
+        let keep: Vec<LUID> = KEEP_PRIVILEGES
+            .iter()
+            .filter_map(|name| {
+                let mut luid = LUID::default();
+                LookupPrivilegeValueW(None, *name, &mut luid).ok().map(|_| luid)
+            })
+            .collect();
+
+        // TOKEN_PRIVILEGES with a variable-length array; u64s keep it aligned.
+        let mut buf = vec![0u64; 512];
+        let mut len = 0;
+        GetTokenInformation(
+            token.0,
+            TokenPrivileges,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * 8) as u32,
+            &mut len,
+        )
+        .map_err(|e| e.message())?;
+        let privs = &mut *buf.as_mut_ptr().cast::<TOKEN_PRIVILEGES>();
+        let entries =
+            std::slice::from_raw_parts_mut(privs.Privileges.as_mut_ptr(), privs.PrivilegeCount as usize);
+        let mut removed = 0;
+        for entry in entries.iter_mut() {
+            let kept = keep.iter().any(|k| k.LowPart == entry.Luid.LowPart && k.HighPart == entry.Luid.HighPart);
+            entry.Attributes = if kept {
+                entry.Attributes // unchanged
+            } else {
+                removed += 1;
+                SE_PRIVILEGE_REMOVED
+            };
+        }
+        AdjustTokenPrivileges(token.0, false, Some(privs), 0, None, None).map_err(|e| e.message())?;
+        if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+            return Err("some privileges couldn't be removed".into());
+        }
+        Ok(removed)
+    }
+}
+
+/// Names of the privileges this process's token still holds.
+pub fn current_privileges() -> Vec<String> {
+    let Some(token) = Token::open(TOKEN_QUERY) else { return Vec::new() };
+    let mut buf = vec![0u64; 512];
+    let mut len = 0;
+    unsafe {
+        if GetTokenInformation(token.0, TokenPrivileges, Some(buf.as_mut_ptr().cast()), (buf.len() * 8) as u32, &mut len)
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let privs = &*buf.as_ptr().cast::<TOKEN_PRIVILEGES>();
+        let entries = std::slice::from_raw_parts(privs.Privileges.as_ptr(), privs.PrivilegeCount as usize);
+        entries
+            .iter()
+            .filter_map(|e| {
+                let mut name = [0u16; 128];
+                let mut n = name.len() as u32;
+                LookupPrivilegeNameW(None, &e.Luid, Some(PWSTR(name.as_mut_ptr())), &mut n).ok()?;
+                Some(String::from_utf16_lossy(&name[..n as usize]))
+            })
+            .collect()
+    }
+}
+
+/// The signed-in user's SID, e.g. "S-1-5-21-…". The same whether or not
+/// this process is elevated.
+pub fn user_sid() -> Option<String> {
+    let token = Token::open(TOKEN_QUERY)?;
+    // TOKEN_USER plus the SID it points into; u64s keep it pointer-aligned.
+    let mut buf = [0u64; 64];
+    let mut len = 0;
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            size_of_val(&buf) as u32,
+            &mut len,
+        )
+        .ok()?;
+        let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut text).ok()?;
+        let sid = text.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        sid
+    }
+}
+
+/// COM for the current thread, if it isn't already set up in another mode.
+pub struct Com(bool);
+
+impl Com {
+    pub fn init() -> Self {
+        // S_OK and S_FALSE (already initialised) both need a matching
+        // CoUninitialize; RPC_E_CHANGED_MODE means COM is usable but not ours.
+        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() }
+        }
+    }
+}
+
+/// Start this exe again as administrator, showing the UAC prompt. Blocks
+/// until the prompt is answered. `Ok(false)` if the user said no.
+pub fn relaunch_elevated(args: &str) -> Result<bool, String> {
+    let _com = Com::init();
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let file = HSTRING::from(exe.as_os_str());
+    let params = HSTRING::from(args);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    match unsafe { ShellExecuteExW(&mut info) } {
+        Ok(()) => Ok(true),
+        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(false),
+        Err(e) => Err(e.message()),
+    }
+}
+
+// ---------- single instance ----------
+
 /// Named auto-reset event: the first instance owns it and waits on it; a
 /// later launch signals it ("show your window") and exits.
 pub enum Instance {
@@ -67,19 +279,81 @@ impl ShowSignal {
     }
 }
 
-pub fn claim_single_instance() -> Instance {
+/// Create (or open) the show event. Its security lets the signed-in user
+/// signal it from an unelevated launch even when an elevated instance
+/// created it: by default that object would be owned by Administrators
+/// and labelled high integrity.
+/// Returns the handle and whether the event already existed.
+fn create_show_event() -> windows::core::Result<(HANDLE, bool)> {
+    let name = w!("Local\\AffinityTool.Show");
+    let sddl = user_sid().map(|sid| HSTRING::from(format!("D:(A;;GA;;;{sid})(A;;GA;;;SY)S:(ML;;NW;;;ME)")));
     unsafe {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let have_sd = sddl.as_ref().is_some_and(|s| {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(s, SDDL_REVISION_1, &mut sd, None).is_ok()
+        });
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let event = CreateEventW(have_sd.then_some(&raw const attrs), false, false, name);
+        // Read before anything else can overwrite it.
+        let existed = GetLastError() == ERROR_ALREADY_EXISTS;
+        if have_sd {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        Ok((event?, existed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs on the test process's own token, which is fine: nothing else
+    /// in the tests needs a privilege.
+    #[test]
+    fn drops_all_but_kept_privileges() {
+        let before = current_privileges();
+        let removed = drop_unneeded_privileges().unwrap();
+        let after = current_privileges();
+        let allowed = ["SeIncreaseBasePriorityPrivilege", "SeChangeNotifyPrivilege"];
+        assert!(after.iter().all(|p| allowed.contains(&p.as_str())), "still held: {after:?}");
+        assert_eq!(before.len() - after.len(), removed, "before: {before:?}");
+        assert!(after.iter().any(|p| p == "SeChangeNotifyPrivilege"));
+    }
+
+    #[test]
+    fn reads_user_sid() {
+        assert!(user_sid().is_some_and(|s| s.starts_with("S-1-5-")));
+    }
+}
+
+/// `replace`: we were started by "Restart as administrator" and the old
+/// instance is exiting, so wait (briefly) for it instead of signalling it.
+pub fn claim_single_instance(replace: bool) -> Instance {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
         // Intentionally never closed: it lives as long as the process.
-        let Ok(event) = CreateEventW(None, false, false, w!("Local\\AffinityTool.Show")) else {
+        let Ok((event, existed)) = create_show_event() else {
             return Instance::AlreadyRunning;
         };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        if !existed {
+            return Instance::First(ShowSignal(event));
+        }
+        if replace && Instant::now() < deadline {
+            unsafe {
+                let _ = CloseHandle(event);
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            continue;
+        }
+        unsafe {
             // Let the running instance take the foreground, then wake it.
             let _ = AllowSetForegroundWindow(ASFW_ANY);
             let _ = SetEvent(event);
-            Instance::AlreadyRunning
-        } else {
-            Instance::First(ShowSignal(event))
         }
+        return Instance::AlreadyRunning;
     }
 }

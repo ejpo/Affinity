@@ -3,6 +3,7 @@
 mod about;
 mod config;
 mod proc;
+mod task;
 mod tray;
 mod win;
 
@@ -17,8 +18,8 @@ use gpui::{
 };
 
 use about::AboutTab;
-use config::{Config, Rule};
-use proc::{Priority, ProcInfo, format_mask};
+use config::{Autostart, Config, Rule};
+use proc::{ApplyError, Priority, ProcInfo, format_mask};
 use tray::{RuleLine, Tray, TrayCmd};
 use win::Hwnd;
 
@@ -44,6 +45,8 @@ const TEXT: u32 = 0xe8e9eb;
 const MUTED: u32 = 0x8e939b;
 const ERROR: u32 = 0xff7373;
 const OK: u32 = 0x5fd38d;
+const ADMIN_BG: u32 = 0x4a3a1a;
+const ADMIN_TEXT: u32 = 0xffc861;
 
 struct Status {
     text: SharedString,
@@ -68,7 +71,11 @@ struct AffinityApp {
     /// PIDs a saved rule has been applied to (or tried: `None` = failed),
     /// with their previous settings.
     enforced: HashMap<u32, Option<Original>>,
-    autostart: bool,
+    /// Why a saved rule couldn't be applied, by PID: (exe, error).
+    failed: HashMap<u32, (String, ApplyError)>,
+    /// Running as administrator.
+    elevated: bool,
+    autostart: Autostart,
     status: Option<Status>,
 
     hwnd: Option<Hwnd>,
@@ -84,10 +91,10 @@ struct AffinityApp {
 }
 
 impl AffinityApp {
-    fn new(show_signal: win::ShowSignal, cx: &mut Context<Self>) -> Self {
+    fn new(show_signal: win::ShowSignal, elevated: bool, cx: &mut Context<Self>) -> Self {
         let system_mask = proc::system_mask();
         let config = Config::load();
-        let autostart = config::autostart_enabled();
+        let autostart = config::autostart_state(config.admin_autostart);
 
         // Tray menu events arrive on the UI thread's message loop; forward
         // them into the app through a channel.
@@ -101,7 +108,7 @@ impl AffinityApp {
                 }
             }
         });
-        let tray = match Tray::new(config.rules_enabled, autostart, tx) {
+        let tray = match Tray::new(config.rules_enabled, autostart != Autostart::Off, tx) {
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("tray icon unavailable: {e}");
@@ -129,6 +136,8 @@ impl AffinityApp {
             edit_priority: None,
             config,
             enforced: HashMap::new(),
+            failed: HashMap::new(),
+            elevated,
             autostart,
             status: None,
             hwnd: None,
@@ -162,6 +171,7 @@ impl AffinityApp {
     fn ingest(&mut self, procs: Vec<ProcInfo>, cx: &mut Context<Self>) {
         let live: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
         self.enforced.retain(|pid, _| live.contains(pid));
+        self.failed.retain(|pid, _| live.contains(pid));
 
         let mut procs = procs;
         if self.config.rules_enabled {
@@ -173,12 +183,17 @@ impl AffinityApp {
                 let mask = rule.affinity.map(|m| m as usize & self.system_mask);
                 let original = Original { exe: p.name.clone(), affinity: p.affinity, priority: p.priority };
                 // Recorded even on failure so a protected process isn't retried forever.
-                let applied = proc::apply(p.pid, mask, rule.priority).is_ok();
-                if applied {
-                    p.affinity = mask.or(p.affinity);
-                    p.priority = rule.priority.or(p.priority);
+                match proc::apply(p.pid, mask, rule.priority) {
+                    Ok(()) => {
+                        p.affinity = mask.or(p.affinity);
+                        p.priority = rule.priority.or(p.priority);
+                        self.enforced.insert(p.pid, Some(original));
+                    }
+                    Err(e) => {
+                        self.failed.insert(p.pid, (p.name.clone(), e));
+                        self.enforced.insert(p.pid, None);
+                    }
                 }
-                self.enforced.insert(p.pid, applied.then_some(original));
             }
         }
 
@@ -200,6 +215,7 @@ impl AffinityApp {
         self.config.rules_enabled = enabled;
         if enabled {
             self.enforced.clear();
+            self.failed.clear();
             let procs = std::mem::take(&mut self.procs);
             self.ingest(procs, cx);
             self.set_status("Saved rules are on", false);
@@ -215,6 +231,7 @@ impl AffinityApp {
                     }
                 }
             }
+            self.failed.clear();
             self.set_status(format!("Saved rules are off ({restored} process(es) restored)"), false);
         }
         if let Err(e) = self.config.save() {
@@ -226,9 +243,10 @@ impl AffinityApp {
 
     /// Push current state into the tray menu.
     fn sync_tray(&mut self) {
-        let Some(tray) = self.tray.as_mut() else { return };
-        tray.set_checks(self.config.rules_enabled, self.autostart);
-        let lines = self
+        if self.tray.is_none() {
+            return;
+        }
+        let lines: Vec<RuleLine> = self
             .config
             .rules
             .iter()
@@ -244,10 +262,28 @@ impl AffinityApp {
                 if running > 0 {
                     parts.push(format!("{running} running"));
                 }
+                if self.rule_needs_admin(&r.exe) {
+                    parts.push("needs administrator".into());
+                }
                 RuleLine { exe: r.exe.clone(), label: parts.join("  ·  ") }
             })
             .collect();
-        tray.set_rules(lines);
+        let (rules_enabled, autostart) = (self.config.rules_enabled, self.autostart != Autostart::Off);
+        if let Some(tray) = self.tray.as_mut() {
+            tray.set_checks(rules_enabled, autostart);
+            tray.set_rules(lines);
+        }
+    }
+
+    /// A running process for this rule was refused access, and running as
+    /// administrator could fix that.
+    fn rule_needs_admin(&self, exe: &str) -> bool {
+        !self.elevated && self.failed.values().any(|(e, err)| err.access_denied && e.eq_ignore_ascii_case(exe))
+    }
+
+    /// The error for this rule's running processes, if any couldn't be changed.
+    fn rule_error(&self, exe: &str) -> Option<&ApplyError> {
+        self.failed.values().find(|(e, _)| e.eq_ignore_ascii_case(exe)).map(|(_, err)| err)
     }
 
     fn show_window(&mut self, cx: &mut Context<Self>) {
@@ -290,6 +326,32 @@ impl AffinityApp {
         // Drop the tray icon first so it doesn't linger in the tray.
         self.tray = None;
         cx.quit();
+    }
+
+    /// Start an elevated copy (UAC prompt), then exit so it takes over.
+    fn restart_as_admin(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        self.set_status("Waiting for administrator approval…", false);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            // ShellExecuteEx blocks until the UAC prompt is answered.
+            let result = cx
+                .background_executor()
+                .spawn(async { win::relaunch_elevated(win::REPLACE_ARG) })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(true) => this.quit(cx),
+                Ok(false) => {
+                    this.set_status("Restart as administrator was cancelled", false);
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.set_status(format!("Couldn't restart as administrator: {e}"), true);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_about(&mut self, cx: &mut Context<Self>) {
@@ -353,6 +415,9 @@ impl AffinityApp {
         let result = proc::apply(pid, Some(self.edit_mask), self.edit_priority);
         // A manual change takes the process out of rule management...
         let earlier = self.enforced.remove(&pid).flatten();
+        if result.is_ok() {
+            self.failed.remove(&pid);
+        }
         match &result {
             Ok(()) => {
                 if let Some(p) = self.procs.iter_mut().find(|p| p.pid == pid) {
@@ -387,6 +452,7 @@ impl AffinityApp {
 
     fn remove_rule(&mut self, exe: String, cx: &mut Context<Self>) {
         self.config.rules.retain(|r| r.exe != exe);
+        self.failed.retain(|_, (e, _)| !e.eq_ignore_ascii_case(&exe));
         // Processes keep their current settings; just stop tracking them.
         self.enforced
             .retain(|_, o| o.as_ref().is_none_or(|o| !o.exe.eq_ignore_ascii_case(&exe)));
@@ -400,16 +466,24 @@ impl AffinityApp {
     }
 
     fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
-        let want = !self.autostart;
-        match config::set_autostart(want) {
-            Ok(()) => {
-                self.autostart = want;
+        let want = self.autostart == Autostart::Off;
+        match config::set_autostart(want, self.elevated) {
+            Ok(state) => {
+                self.autostart = state;
                 self.set_status(
-                    if want { "Will start in the tray with Windows" } else { "Removed from startup" },
+                    match state {
+                        Autostart::Admin => "Will start in the tray with Windows, as administrator",
+                        Autostart::User => "Will start in the tray with Windows",
+                        Autostart::Off => "Removed from startup",
+                    },
                     false,
                 );
             }
             Err(e) => self.set_status(format!("Startup setting failed: {e}"), true),
+        }
+        self.config.admin_autostart = self.autostart == Autostart::Admin;
+        if let Err(e) = self.config.save() {
+            self.set_status(format!("Couldn't save setting: {e}"), true);
         }
         self.sync_tray();
         cx.notify();
@@ -558,10 +632,22 @@ impl AffinityApp {
                             .child(format!("{} / {}", self.visible.len(), self.procs.len())),
                     ),
             )
+            .when(self.elevated, |d| {
+                d.child(
+                    div()
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .text_xs()
+                        .bg(rgb(ADMIN_BG))
+                        .text_color(rgb(ADMIN_TEXT))
+                        .child("Administrator"),
+                )
+            })
             .child(checkbox(
                 "autostart",
-                "Start with Windows",
-                self.autostart,
+                if self.autostart == Autostart::Admin { "Start with Windows (as admin)" } else { "Start with Windows" },
+                self.autostart != Autostart::Off,
                 cx.listener(|this, _, _, cx| this.toggle_autostart(cx)),
             ))
             .child(
@@ -625,6 +711,12 @@ impl AffinityApp {
                 item("menu-hide", "Hide to tray", "")
                     .on_click(cx.listener(|this, _, _, cx| this.hide_to_tray(cx))),
             )
+            .when(!self.elevated, |menu| {
+                menu.child(
+                    item("menu-admin", "Restart as administrator", "UAC")
+                        .on_click(cx.listener(|this, _, _, cx| this.restart_as_admin(cx))),
+                )
+            })
             .child(div().my_1().h(px(1.)).bg(rgb(BORDER)))
             .child(
                 item("menu-quit", "Quit", "Stops rules")
@@ -880,6 +972,11 @@ impl AffinityApp {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · ");
+                let problem = if self.rule_needs_admin(&r.exe) {
+                    Some("Needs administrator (see ☰ menu)".to_string())
+                } else {
+                    self.rule_error(&r.exe).map(|e| format!("Couldn't apply: {e}"))
+                };
                 div()
                     .flex()
                     .items_center()
@@ -895,7 +992,10 @@ impl AffinityApp {
                             .flex()
                             .flex_col()
                             .child(div().text_sm().text_color(rgb(TEXT)).truncate().child(r.exe.clone()))
-                            .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(summary)),
+                            .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(summary))
+                            .when_some(problem, |d, text| {
+                                d.child(div().text_xs().text_color(rgb(ERROR)).truncate().child(text))
+                            }),
                     )
                     .child(
                         div()
@@ -1146,8 +1246,16 @@ fn checkbox(
 }
 
 fn main() {
+    // Least privilege: keep only what changing priorities needs. Matters most
+    // when elevated, where the token carries SeDebugPrivilege and friends.
+    if let Err(e) = win::drop_unneeded_privileges() {
+        eprintln!("couldn't drop privileges: {e}");
+    }
+    let elevated = win::is_elevated();
+
     // A second launch just asks the running instance to show its window.
-    let win::Instance::First(show_signal) = win::claim_single_instance() else {
+    let replace = std::env::args().any(|a| a == win::REPLACE_ARG);
+    let win::Instance::First(show_signal) = win::claim_single_instance(replace) else {
         return;
     };
     // Launched at login: start hidden in the tray.
@@ -1180,7 +1288,7 @@ fn main() {
                 });
                 let handle = window.window_handle();
                 cx.new(|cx| {
-                    let mut app = AffinityApp::new(show_signal, cx);
+                    let mut app = AffinityApp::new(show_signal, elevated, cx);
                     app.hwnd = hwnd;
                     app.window = Some(handle);
                     app.placed = !start_hidden;

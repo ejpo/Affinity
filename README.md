@@ -34,11 +34,19 @@
   - **Saved rules:** every rule with its cores, priority and how many matching processes are running. Click one to open the window filtered to that program.
   - **Start with Windows**
   - **Quit**
-- **Start with Windows** adds an entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. It needs no admin rights. Launched that way, Affinity starts hidden in the tray.
-- **Single instance:** launching the exe again brings up the copy that's already running instead of starting a second one.
+- **Start with Windows** adds an entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. It needs no admin rights. Launched that way, Affinity starts hidden in the tray, **without** administrator rights.
+- **Start with Windows as administrator:** tick the box while Affinity runs as administrator and it creates a Task Scheduler logon task ("Affinity startup (*your user*)") set to run with highest privileges instead. Windows then starts it elevated at logon with no UAC prompt, so rules for service processes such as `audiodg.exe` keep working after a reboot. The checkbox reads "Start with Windows (as admin)". Turning it off again needs administrator rights too.
+- **Single instance:** launching the exe again brings up the copy that's already running instead of starting a second one, including when that copy runs as administrator.
+
+### Administrator rights and least privilege
+- Some processes, such as `audiodg.exe` (run by LOCAL SERVICE) and other services, only accept changes from an administrator. A rule that hits one shows **Needs administrator** in the window and the tray menu.
+- **☰ → Restart as administrator** relaunches Affinity elevated (UAC prompt). An **Administrator** badge in the toolbar shows when it runs that way.
+- At startup Affinity permanently removes every privilege from its own token except the two it can use: `SeIncreaseBasePriorityPrivilege` (Realtime priority) and `SeChangeNotifyPrivilege` (required by Windows). Even elevated, it doesn't hold `SeDebugPrivilege`, `SeTakeOwnershipPrivilege`, `SeLoadDriverPrivilege` and the rest, so they can't be misused through it. *About Affinity* lists the privileges it holds.
+- It only ever opens other processes for "set information" and "query limited information": enough to change affinity and priority, but never to read or write their memory.
+
 
 ### Window
-- **☰ menu** with *About Affinity*, *Hide to tray* and *Quit*.
+- **☰ menu** with *About Affinity*, *Hide to tray*, *Restart as administrator* (when not elevated) and *Quit*.
 - **About panel** showing the version, author, license, the Rust compiler and target it was built with, the GPUI version, and the full license texts of all 269 third-party crates compiled into the app.
 
 ## Memory and CPU footprint
@@ -115,9 +123,10 @@ Each push to `main` builds again and publishes a release tagged with the version
 |---|---|
 | `src/main.rs` | App state, rule enforcement, the main window UI, text input, ☰ menu |
 | `src/proc.rs` | Win32 process layer: enumerate processes, read and set affinity and priority |
-| `src/config.rs` | Saved rules (`config.json`) and the Start with Windows registry entry |
+| `src/config.rs` | Saved rules (`config.json`) and the Start with Windows setting |
+| `src/task.rs` | The elevated Start with Windows logon task (Task Scheduler) |
 | `src/tray.rs` | Tray icon and its context menu |
-| `src/win.rs` | Hide and show the window, and the single-instance guard |
+| `src/win.rs` | Hide and show the window, single-instance guard, elevation and privilege handling |
 | `src/about.rs` | About panel and the third-party license parser |
 | `build.rs` | Embeds the icon and records the rustc and GPUI versions for the About panel |
 | `assets/` | Icon sources, resource script, generated third-party licenses |
@@ -128,7 +137,7 @@ Each push to `main` builds again and publishes a release tagged with the version
 
 - Supports up to 64 logical processors (one processor group).
 - Closing the window doesn't quit the app; use *Quit* from the ☰ menu or the tray.
-- Changing protected, system or other users' processes needs Affinity to run as administrator. Otherwise the error ("Access is denied") is shown in the panel.
+- Changing system, service or other users' processes needs Affinity to run as administrator; rules for them show "Needs administrator" otherwise. Protected processes (PPL, such as anti-malware services) can't be changed even then.
 - Turning rules off restores processes to the settings they had before a rule touched them, but only for processes still running since Affinity applied the rule.
 
 ## License

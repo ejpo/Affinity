@@ -1,5 +1,6 @@
-//! Saved rules (%APPDATA%\AffinityTool\config.json) and the
-//! "Start with Windows" entry under HKCU\...\Run.
+//! Saved rules (%APPDATA%\AffinityTool\config.json) and "Start with
+//! Windows": an entry under HKCU\...\Run, or, when set up as administrator,
+//! an elevated logon task (see `task`).
 
 use std::path::PathBuf;
 
@@ -11,6 +12,7 @@ use windows::Win32::System::Registry::{
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::proc::Priority;
+use crate::task::{self, TaskState};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "AffinityTool";
@@ -30,6 +32,10 @@ pub struct Config {
     #[serde(default = "yes")]
     pub rules_enabled: bool,
     pub rules: Vec<Rule>,
+    /// Last known: "Start with Windows" uses the elevated logon task. Only a
+    /// fallback for when Task Scheduler won't say whether the task exists.
+    #[serde(default)]
+    pub admin_autostart: bool,
 }
 
 fn yes() -> bool {
@@ -38,7 +44,7 @@ fn yes() -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { rules_enabled: true, rules: Vec::new() }
+        Self { rules_enabled: true, rules: Vec::new(), admin_autostart: false }
     }
 }
 
@@ -81,8 +87,47 @@ fn startup_command() -> Result<String, String> {
     Ok(format!("\"{}\" {MINIMIZED_ARG}", exe.display()))
 }
 
+/// How Affinity starts with Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Autostart {
+    Off,
+    /// Run-key entry: starts unelevated.
+    User,
+    /// Logon task: starts elevated, no UAC prompt.
+    Admin,
+}
+
+pub fn autostart_state(admin_hint: bool) -> Autostart {
+    match task::state() {
+        TaskState::Present => Autostart::Admin,
+        TaskState::Unknown if admin_hint => Autostart::Admin,
+        _ if run_entry_enabled() => Autostart::User,
+        _ => Autostart::Off,
+    }
+}
+
+/// Turn startup on (as admin when `elevated`, otherwise as a normal Run
+/// entry) or off. Returns the new state.
+pub fn set_autostart(on: bool, elevated: bool) -> Result<Autostart, String> {
+    if on {
+        if elevated {
+            task::create()?;
+            // One startup entry at a time.
+            let _ = set_run_entry(false);
+            Ok(Autostart::Admin)
+        } else {
+            set_run_entry(true)?;
+            Ok(Autostart::User)
+        }
+    } else {
+        set_run_entry(false)?;
+        task::delete()?;
+        Ok(Autostart::Off)
+    }
+}
+
 /// True when the Run entry exists and points at this executable.
-pub fn autostart_enabled() -> bool {
+fn run_entry_enabled() -> bool {
     let mut buf = [0u16; 1024];
     let mut size = (buf.len() * 2) as u32;
     let status = unsafe {
@@ -104,7 +149,7 @@ pub fn autostart_enabled() -> bool {
     startup_command().is_ok_and(|cmd| cmd.eq_ignore_ascii_case(&current))
 }
 
-pub fn set_autostart(enabled: bool) -> Result<(), String> {
+fn set_run_entry(enabled: bool) -> Result<(), String> {
     let status = unsafe {
         if enabled {
             let cmd: Vec<u16> = startup_command()?.encode_utf16().chain([0]).collect();

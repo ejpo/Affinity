@@ -2,7 +2,7 @@
 //! change their CPU affinity mask and priority class.
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -141,21 +141,41 @@ pub fn list_processes() -> Vec<ProcInfo> {
     out
 }
 
+#[derive(Clone, Debug)]
+pub struct ApplyError {
+    pub message: String,
+    /// Windows refused access: usually fixed by running as administrator.
+    pub access_denied: bool,
+}
+
+impl ApplyError {
+    fn new(prefix: &str, e: windows::core::Error) -> Self {
+        Self {
+            message: format!("{prefix}{}", e.message().trim()),
+            access_denied: e.code() == E_ACCESSDENIED,
+        }
+    }
+}
+
+impl std::fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Apply an affinity mask and/or priority class to a process.
-pub fn apply(pid: u32, affinity: Option<usize>, priority: Option<Priority>) -> Result<(), String> {
+pub fn apply(pid: u32, affinity: Option<usize>, priority: Option<Priority>) -> Result<(), ApplyError> {
+    if affinity == Some(0) {
+        return Err(ApplyError { message: "Select at least one core".into(), access_denied: false });
+    }
     let handle = open(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION)
-        .map_err(|e| e.message().trim().to_string())?;
+        .map_err(|e| ApplyError::new("", e))?;
     unsafe {
         if let Some(mask) = affinity {
-            if mask == 0 {
-                return Err("Select at least one core".into());
-            }
-            SetProcessAffinityMask(handle.0, mask)
-                .map_err(|e| format!("Affinity: {}", e.message().trim()))?;
+            SetProcessAffinityMask(handle.0, mask).map_err(|e| ApplyError::new("Affinity: ", e))?;
         }
         if let Some(p) = priority {
-            SetPriorityClass(handle.0, p.class())
-                .map_err(|e| format!("Priority: {}", e.message().trim()))?;
+            SetPriorityClass(handle.0, p.class()).map_err(|e| ApplyError::new("Priority: ", e))?;
         }
     }
     Ok(())

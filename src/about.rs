@@ -280,6 +280,14 @@ impl AffinityApp {
                     .child(kv("License", format!("{APP_LICENSE_ID} (see the License tab)")))
                     .child(kv("Built with", RUSTC_VERSION.to_string()))
                     .child(kv("Target", TARGET.to_string()))
+                    .child(kv(
+                        "Running as",
+                        if self.elevated { "Administrator" } else { "Standard user" }.to_string(),
+                    ))
+                    .child(kv("Privileges", {
+                        let held = crate::win::current_privileges();
+                        if held.is_empty() { "None".to_string() } else { held.join(", ") }
+                    }))
                     .child(kv("UI library", format!("GPUI {GPUI_VERSION} by Zed Industries · {}", gpui_license())))
                     .child(kv(
                         "Other libraries",
