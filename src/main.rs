@@ -86,6 +86,10 @@ struct AffinityApp {
     helper: sys::HelperState,
     /// A UAC prompt, or the helper command it started, is in progress.
     helper_busy: bool,
+    /// The helper next to Affinity.exe differs from the installed one (a
+    /// newer or rebuilt Affinity): offer to update it. Checked at startup
+    /// and after each helper command, not every pass.
+    helper_outdated: bool,
     status: Option<Status>,
 
     hwnd: Option<Hwnd>,
@@ -153,6 +157,7 @@ impl AffinityApp {
             autostart,
             helper: sys::HelperState::read(),
             helper_busy: false,
+            helper_outdated: false,
             status: None,
             hwnd: None,
             window: None,
@@ -162,6 +167,7 @@ impl AffinityApp {
             about: None,
             about_expanded: None,
         };
+        this.refresh_helper();
         this.ingest(proc::list_processes(), cx);
 
         // Poll the process table off the UI thread.
@@ -356,6 +362,35 @@ impl AffinityApp {
         exe.exists().then_some(exe)
     }
 
+    /// True when the installed helper isn't byte-for-byte the one next to
+    /// Affinity.exe. Compares contents, not version numbers, so a rebuild
+    /// with the same version counts too. Both files are about 400 KB.
+    fn helper_differs(installed: Option<&str>) -> bool {
+        let (Some(bundled), Some(installed)) = (Self::bundled_helper(), installed) else { return false };
+        if sys::same_path(&bundled.display().to_string(), installed) {
+            return false; // the installer's copy: they're the same file
+        }
+        match (std::fs::read(&bundled), std::fs::read(installed)) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => false,
+        }
+    }
+
+    fn refresh_helper(&mut self) {
+        self.helper = sys::HelperState::read();
+        self.helper_outdated = self.helper.installed && Self::helper_differs(self.helper.exe.as_deref());
+        if self.helper_outdated {
+            sys::log::write("the installed system helper differs from the one next to Affinity.exe");
+        }
+    }
+
+    /// Install the helper next to Affinity.exe over the installed one,
+    /// keeping the system rules.
+    fn update_helper(&mut self, cx: &mut Context<Self>) {
+        let Some(exe) = Self::bundled_helper() else { return };
+        self.run_helper(exe, vec!["install".into()], "System helper updated. Your system rules are kept.", cx);
+    }
+
     /// Run a helper command through a UAC prompt, off the UI thread, then
     /// re-read the helper's state and report.
     fn run_helper(&mut self, exe: PathBuf, args: Vec<String>, done: &'static str, cx: &mut Context<Self>) {
@@ -378,7 +413,7 @@ impl AffinityApp {
             });
             let _ = this.update(cx, |this, cx| {
                 this.helper_busy = false;
-                this.helper = sys::HelperState::read();
+                this.refresh_helper();
                 match result {
                     Ok(None) => this.set_status("Cancelled at the administrator prompt", false),
                     Ok(Some(0)) => this.set_status(done, false),
@@ -1118,11 +1153,24 @@ impl AffinityApp {
                 note("Helper installed but not running. It starts with Windows.".into(), WARN)
             };
             let mut col = div().flex().flex_col().gap_1().child(state);
-            if self.helper.version.as_deref() != Some(sys::VERSION) {
-                col = col.child(note(
-                    format!("The helper is v{version} and Affinity is v{}: turn the helper off and on to update it.", sys::VERSION),
-                    WARN,
-                ));
+            let version_differs = self.helper.version.as_deref() != Some(sys::VERSION);
+            if (self.helper_outdated || version_differs) && !self.helper_busy {
+                let text = if version_differs {
+                    format!("The helper is v{version} and Affinity is v{}.", sys::VERSION)
+                } else {
+                    "The installed helper differs from the one that came with this Affinity.".to_string()
+                };
+                col = col.child(note(text, WARN));
+                if Self::bundled_helper().is_some() {
+                    col = col.child(
+                        div().flex().child(
+                            button("update-helper", "Update helper", false, cx.listener(|this, _, _, cx| this.update_helper(cx)))
+                                .px_2()
+                                .py_1()
+                                .text_xs(),
+                        ),
+                    );
+                }
             }
             if self.helper.rules.is_empty() {
                 col = col.child(note(
