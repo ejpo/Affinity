@@ -107,6 +107,8 @@ struct AffinityApp {
     update_busy: bool,
     /// Show only processes that a saved or system rule matches.
     rules_only: bool,
+    /// Show the one-time question about daily update checks (first start).
+    ask_updates: bool,
     status: Option<Status>,
 
     hwnd: Option<Hwnd>,
@@ -124,7 +126,18 @@ struct AffinityApp {
 impl AffinityApp {
     fn new(show_signal: win::ShowSignal, elevated: bool, cx: &mut Context<Self>) -> Self {
         let system_mask = proc::system_mask();
-        let config = Config::load();
+        let mut config = Config::load();
+        // First start: ask about update checks once, on this run only. "Off"
+        // is saved straight away, so ignoring the question doesn't bring it
+        // back next time; the answer (or the menus) can turn checks on.
+        let ask_updates = config.update_check.is_none();
+        if ask_updates {
+            config.update_check = Some(false);
+            match config.save() {
+                Ok(()) => sys::log::write("first start: asking about daily update checks (saved as off until answered)"),
+                Err(e) => sys::log::write(&format!("couldn't save the update check setting: {e}")),
+            }
+        }
         let autostart = config::autostart_enabled();
 
         // Tray menu events arrive on the UI thread's message loop; forward
@@ -140,7 +153,7 @@ impl AffinityApp {
                 }
             }
         });
-        let tray = match Tray::new(config.rules_enabled, config.notify_rules, autostart, tx) {
+        let tray = match Tray::new(config.rules_enabled, config.notify_rules, autostart, config.update_check == Some(true), tx) {
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("tray icon unavailable: {e}");
@@ -182,6 +195,7 @@ impl AffinityApp {
             update: None,
             update_busy: false,
             rules_only: false,
+            ask_updates,
             status: None,
             hwnd: None,
             window: None,
@@ -344,8 +358,9 @@ impl AffinityApp {
             })
             .collect();
         let (rules_enabled, notify, autostart) = (self.config.rules_enabled, self.config.notify_rules, self.autostart);
+        let update_check = self.config.update_check == Some(true);
         if let Some(tray) = self.tray.as_mut() {
-            tray.set_checks(rules_enabled, notify, autostart);
+            tray.set_checks(rules_enabled, notify, autostart, update_check);
             tray.set_rules(lines);
         }
     }
@@ -386,6 +401,7 @@ impl AffinityApp {
             TrayCmd::ToggleRules => self.set_rules_enabled(!self.config.rules_enabled, cx),
             TrayCmd::ToggleAutostart => self.toggle_autostart(cx),
             TrayCmd::ToggleNotify => self.toggle_notify(cx),
+            TrayCmd::ToggleUpdateCheck => self.set_update_check(self.config.update_check != Some(true), cx),
             TrayCmd::ShowRule(exe) => {
                 self.filter = exe;
                 self.marked = None;
@@ -583,11 +599,13 @@ impl AffinityApp {
     }
 
     fn set_update_check(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.ask_updates = false;
         self.config.update_check = Some(on);
         sys::log::write(if on { "daily update check turned on" } else { "daily update check turned off" });
         if let Err(e) = self.config.save() {
             self.set_status(format!("Couldn't save: {e}"), true);
         }
+        self.sync_tray();
         self.menu_open = false;
         if on {
             self.check_if_due(cx);
@@ -1161,7 +1179,7 @@ impl AffinityApp {
                 .text_sm()
         };
         let small = |b: Stateful<Div>| b.px_3().py_1().text_xs();
-        if self.config.update_check.is_none() {
+        if self.ask_updates {
             return Some(
                 bar()
                     .child(
@@ -1255,7 +1273,7 @@ impl AffinityApp {
             })))
             .child({
                 let on = self.config.update_check == Some(true);
-                item("menu-update-daily", "Check daily", if on { "On" } else { "Off" })
+                item("menu-update-daily", "Check for updates daily", if on { "On" } else { "Off" })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_update_check(!on, cx)))
             })
             .child(div().my_1().h(px(1.)).bg(rgb(BORDER)))

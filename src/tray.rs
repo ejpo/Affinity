@@ -12,6 +12,7 @@ pub enum TrayCmd {
     ToggleRules,
     ToggleAutostart,
     ToggleNotify,
+    ToggleUpdateCheck,
     /// Open the window filtered to this exe.
     ShowRule(String),
     Quit,
@@ -21,6 +22,7 @@ const ID_OPEN: &str = "open";
 const ID_RULES: &str = "rules-enabled";
 const ID_AUTOSTART: &str = "autostart";
 const ID_NOTIFY: &str = "notify";
+const ID_UPDATES: &str = "update-check";
 const ID_QUIT: &str = "quit";
 const RULE_PREFIX: &str = "rule:";
 
@@ -36,6 +38,7 @@ pub struct Tray {
     rules_enabled: CheckMenuItem,
     autostart: CheckMenuItem,
     notify: CheckMenuItem,
+    updates: CheckMenuItem,
     /// The icon's id in Shell_NotifyIcon calls, found at startup (see
     /// `find_icon_id`); `None` if it couldn't be found.
     icon_id: Option<u32>,
@@ -50,6 +53,7 @@ impl Tray {
         rules_enabled: bool,
         notify: bool,
         autostart: bool,
+        update_check: bool,
         send: async_channel::Sender<TrayCmd>,
     ) -> Result<Self, String> {
         let open = MenuItem::with_id(ID_OPEN, "Open Affinity", true, None);
@@ -57,6 +61,7 @@ impl Tray {
         let rules = Submenu::new("Saved rules", true);
         let notify = CheckMenuItem::with_id(ID_NOTIFY, "Notify when rules apply", true, notify, None);
         let autostart = CheckMenuItem::with_id(ID_AUTOSTART, "Start with Windows", true, autostart, None);
+        let updates = CheckMenuItem::with_id(ID_UPDATES, "Check for updates daily", true, update_check, None);
         let quit = MenuItem::with_id(ID_QUIT, "Quit", true, None);
 
         let menu = Menu::new();
@@ -68,6 +73,7 @@ impl Tray {
             &notify,
             &PredefinedMenuItem::separator(),
             &autostart,
+            &updates,
             &PredefinedMenuItem::separator(),
             &quit,
         ])
@@ -91,6 +97,7 @@ impl Tray {
                 ID_RULES => TrayCmd::ToggleRules,
                 ID_AUTOSTART => TrayCmd::ToggleAutostart,
                 ID_NOTIFY => TrayCmd::ToggleNotify,
+                ID_UPDATES => TrayCmd::ToggleUpdateCheck,
                 ID_QUIT => TrayCmd::Quit,
                 _ => match id.strip_prefix(RULE_PREFIX) {
                     Some(exe) => TrayCmd::ShowRule(exe.to_string()),
@@ -114,7 +121,7 @@ impl Tray {
         if icon_id.is_none() {
             affinity_helper::log::write("couldn't find the tray icon's id; notifications won't show");
         }
-        let mut this = Self { _icon: tray, rules_enabled, autostart, notify, icon_id, rules, shown_rules: Vec::new() };
+        let mut this = Self { _icon: tray, rules_enabled, autostart, notify, updates, icon_id, rules, shown_rules: Vec::new() };
         this.set_rules(Vec::new());
         Ok(this)
     }
@@ -150,11 +157,12 @@ impl Tray {
         }
     }
 
-    pub fn set_checks(&self, rules_enabled: bool, notify: bool, autostart: bool) {
+    pub fn set_checks(&self, rules_enabled: bool, notify: bool, autostart: bool, update_check: bool) {
         // Windows toggles the check itself on click; re-assert the real state.
         self.rules_enabled.set_checked(rules_enabled);
         self.autostart.set_checked(autostart);
         self.notify.set_checked(notify);
+        self.updates.set_checked(update_check);
     }
 
     /// Rebuild the rules submenu, only when its contents actually changed.

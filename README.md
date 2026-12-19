@@ -36,6 +36,7 @@
   - **Apply saved rules:** the on/off switch
   - **Saved rules:** every rule with its cores, priority and how many matching processes are running. Click one to open the window filtered to that program.
   - **Notify when rules apply**
+  - **Check for updates daily**
   - **Start with Windows**
   - **Quit**
 - **Start with Windows** adds an entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. It needs no admin rights. Launched that way, Affinity starts hidden in the tray, as a standard (unelevated) program.
@@ -81,14 +82,14 @@ How it's kept small and hard to misuse:
 Affinity itself also removes every privilege except `SeIncreaseBasePriorityPrivilege` (Realtime priority) and `SeChangeNotifyPrivilege` at startup. That matters if someone runs it as administrator anyway. *About Affinity* lists the privileges it holds.
 
 ### Updates (off until you say yes)
-- **Asked once:** the first time Affinity opens, a bar asks whether to check for updates once a day. Until you answer, and if you say no, it never contacts GitHub by itself. **☰ → Check daily** changes your answer; **☰ → Check for updates** checks once, now.
+- **Asked once:** the first time Affinity opens, a bar asks whether to check for updates once a day. The setting is saved as off straight away (`update_check` in `config.json`), so the question doesn't come back even if you ignore it, and Affinity never contacts GitHub by itself unless you turn it on. **Check for updates daily**, in the ☰ menu and the tray menu, changes it; **☰ → Check for updates** checks once, now.
 - **The check** asks GitHub's API for the latest release of this repository. It sends a plain request with a generic `AffinityTool-updater/<version>` user agent, and nothing about you or the PC.
 - **Installing:** when a newer version is out, a bar offers **Install update**. Affinity downloads the new installer, checks its SHA-256 against the release's `SHA256SUMS.txt`, locks the file so it can't be swapped, checks it again, and runs it: one UAC prompt, a silent install, and Affinity starts again. The system helper, if it's on, is set up again with the new version. Portable copies get a **Download** link to the release page instead.
 - **Pinned TLS:** every connection (the API, the download link and the host it redirects to) must chain to one of a few certificate authority keys built into Affinity: Sectigo/USERTrust, Let's Encrypt (ISRG) and DigiCert, the CAs GitHub uses now or has used. A certificate from a root added on this PC, such as TLS inspection or malware, or from any other CA, is refused before anything is read or any redirect followed, with no fallback. If GitHub moves to a CA outside that set, updating stops working until you install a newer Affinity by hand.
 - **Not code-signed:** releases aren't Authenticode-signed, so the checksum list comes from the same release as the installer. The pins make sure both come from GitHub.
 
 ### Window
-- **☰ menu** with *About Affinity*, *Hide to tray*, *Open log folder*, *Check for updates*, *Check daily* and *Quit*.
+- **☰ menu** with *About Affinity*, *Hide to tray*, *Open log folder*, *Check for updates*, *Check for updates daily* and *Quit*.
 - **About panel** showing the version, author, license, the Rust compiler and target it was built with, the GPUI version, and the full license texts of all 269 third-party crates compiled into the app.
 
 ## Memory and CPU footprint
