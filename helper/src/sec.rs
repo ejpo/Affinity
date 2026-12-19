@@ -254,12 +254,34 @@ mod tests {
         check_admin_only(&Path::new(&windir).join("System32").join("kernel32.dll")).unwrap();
     }
 
+    /// A folder (and a file in it) that the built-in Users group may modify
+    /// must be rejected. The folder is made here rather than relying on the
+    /// build folder being user-writable: CI runs the tests elevated, where
+    /// the checkout can be admin-only, and the check rightly accepts it.
     #[test]
-    fn user_folders_are_not_admin_only() {
-        // The test exe sits in this repo's target folder, which this user can write.
-        let exe = std::env::current_exe().unwrap();
-        assert!(check_admin_only(&exe).is_err());
-        assert!(check_admin_only(exe.parent().unwrap()).is_err());
+    fn folders_users_can_change_are_not_admin_only() {
+        let dir = std::env::temp_dir().join(format!("affinity-acl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // S-1-5-32-545 is BUILTIN\Users; (OI)(CI) passes it on to files created inside.
+        let granted = std::process::Command::new(
+            Path::new(&std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+                .join("System32")
+                .join("icacls.exe"),
+        )
+        .arg(&dir)
+        .args(["/grant", "*S-1-5-32-545:(OI)(CI)M"])
+        .output()
+        .unwrap();
+        assert!(granted.status.success(), "icacls: {}", String::from_utf8_lossy(&granted.stdout));
+        let file = dir.join("helper.exe");
+        std::fs::write(&file, b"test").unwrap();
+
+        let dir_result = check_admin_only(&dir);
+        let file_result = check_admin_only(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dir_result.is_err(), "folder accepted");
+        assert!(file_result.is_err(), "file accepted");
     }
 
     /// Runs on the test process's own token; no other test needs a privilege.
