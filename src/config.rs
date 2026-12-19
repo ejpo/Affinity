@@ -29,6 +29,9 @@ pub struct Config {
     /// Master switch for applying saved rules (toggled from the tray).
     #[serde(default = "yes")]
     pub rules_enabled: bool,
+    /// A Windows notification each time a rule is applied. Off by default.
+    #[serde(default)]
+    pub notify_rules: bool,
     pub rules: Vec<Rule>,
 }
 
@@ -38,7 +41,7 @@ fn yes() -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { rules_enabled: true, rules: Vec::new() }
+        Self { rules_enabled: true, notify_rules: false, rules: Vec::new() }
     }
 }
 

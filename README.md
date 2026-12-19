@@ -24,6 +24,7 @@
 - **Apply & remember** saves a rule keyed on the executable name (e.g. `game.exe`).
 - Rules are applied automatically to every matching process, including ones started later. Affinity checks for new processes every 2 seconds.
 - **Apply rules** is a master on/off switch. Turning it off **restores the original affinity and priority** of every process a rule changed, and turning it back on re-applies the rules.
+- **Notify** (off by default) shows a Windows notification when a rule is applied to a newly started process, such as "game.exe: cores 0-3, High". System rules are included. To avoid floods from a program restarting in a loop, each program is announced at most once a minute and at most three a minute in all; the next notification says how many were held back. Rules applied to processes already running when Affinity starts aren't announced. Do Not Disturb holds them back as usual.
 - Rules are stored in `%APPDATA%\AffinityTool\config.json`.
 
 ### Tray and startup
@@ -32,6 +33,7 @@
   - **Open Affinity**
   - **Apply saved rules:** the on/off switch
   - **Saved rules:** every rule with its cores, priority and how many matching processes are running. Click one to open the window filtered to that program.
+  - **Notify when rules apply**
   - **Start with Windows**
   - **Quit**
 - **Start with Windows** adds an entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. It needs no admin rights. Launched that way, Affinity starts hidden in the tray, as a standard (unelevated) program.

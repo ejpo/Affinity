@@ -64,7 +64,7 @@ Decisions (Ethan, 2026-12-19):
   - errors that today only show briefly in the status line.
 
   Logs already rotate at 512 KB. Add "Open log folder" to the ☰ menu.
-- [ ] **Optional toasts when a rule is applied** (off by default). A Windows
+- [x] **Optional toasts when a rule is applied** (off by default). A Windows
   notification such as "Applied rule to game.exe: cores 0-3, High".
   - A setting in the window and the tray menu.
   - Rate-limit, so a program restarting in a loop doesn't flood the

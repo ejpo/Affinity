@@ -93,6 +93,12 @@ struct AffinityApp {
     /// With the helper set to run only while Affinity runs: when Affinity
     /// last started its task, and the error if that failed.
     helper_start: Option<(std::time::Instant, Option<String>)>,
+    /// Rate limits for rule notifications.
+    notes: Notes,
+    /// Applied process count per system rule (lower-case path), to notify
+    /// when one goes up. `None` until the first read, so rules already
+    /// applied at startup aren't announced.
+    system_applied: Option<HashMap<String, u32>>,
     status: Option<Status>,
 
     hwnd: Option<Hwnd>,
@@ -126,7 +132,7 @@ impl AffinityApp {
                 }
             }
         });
-        let tray = match Tray::new(config.rules_enabled, autostart, tx) {
+        let tray = match Tray::new(config.rules_enabled, config.notify_rules, autostart, tx) {
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("tray icon unavailable: {e}");
@@ -163,6 +169,8 @@ impl AffinityApp {
             helper_busy: false,
             helper_outdated: false,
             helper_start: None,
+            notes: Notes::default(),
+            system_applied: None,
             status: None,
             hwnd: None,
             window: None,
@@ -200,6 +208,10 @@ impl AffinityApp {
         self.enforced.retain(|pid, _| live.contains(pid));
         self.failed.retain(|pid, _| live.contains(pid));
 
+        // Not on the first pass: rules applied to what was already running
+        // at startup (or when rules are turned back on) aren't news.
+        let announce = !self.procs.is_empty();
+        let mut applied_now: Vec<(String, String)> = Vec::new();
         let mut procs = procs;
         if self.config.rules_enabled {
             for p in procs.iter_mut() {
@@ -212,7 +224,9 @@ impl AffinityApp {
                 // Recorded even on failure so a protected process isn't retried forever.
                 match proc::apply(p.pid, mask, rule.priority) {
                     Ok(()) => {
-                        sys::log::write(&format!("rule applied: {} (pid {}): {}", p.name, p.pid, describe(mask, rule.priority, self.system_mask)));
+                        let what = describe(mask, rule.priority, self.system_mask);
+                        sys::log::write(&format!("rule applied: {} (pid {}): {what}", p.name, p.pid));
+                        applied_now.push((p.name.clone(), format!("{}: {what}", p.name)));
                         p.affinity = mask.or(p.affinity);
                         p.priority = rule.priority.or(p.priority);
                         self.enforced.insert(p.pid, Some(original));
@@ -226,6 +240,12 @@ impl AffinityApp {
             }
         }
 
+        if announce {
+            for (exe, text) in applied_now {
+                self.notify_rule(&exe, text);
+            }
+        }
+        self.notify_system_rules();
         self.procs = procs;
         if let Some((pid, _)) = &self.selected {
             if !live.contains(pid) {
@@ -298,9 +318,9 @@ impl AffinityApp {
                 RuleLine { exe: r.exe.clone(), label: parts.join("  ·  ") }
             })
             .collect();
-        let (rules_enabled, autostart) = (self.config.rules_enabled, self.autostart);
+        let (rules_enabled, notify, autostart) = (self.config.rules_enabled, self.config.notify_rules, self.autostart);
         if let Some(tray) = self.tray.as_mut() {
-            tray.set_checks(rules_enabled, autostart);
+            tray.set_checks(rules_enabled, notify, autostart);
             tray.set_rules(lines);
         }
     }
@@ -340,6 +360,7 @@ impl AffinityApp {
             TrayCmd::Show => self.show_window(cx),
             TrayCmd::ToggleRules => self.set_rules_enabled(!self.config.rules_enabled, cx),
             TrayCmd::ToggleAutostart => self.toggle_autostart(cx),
+            TrayCmd::ToggleNotify => self.toggle_notify(cx),
             TrayCmd::ShowRule(exe) => {
                 self.filter = exe;
                 self.marked = None;
@@ -351,6 +372,67 @@ impl AffinityApp {
             }
             TrayCmd::Quit => self.quit(cx),
         }
+    }
+
+    /// A Windows notification that a rule was applied, if they're turned
+    /// on and the rate limits allow it.
+    fn notify_rule(&mut self, exe: &str, text: String) {
+        if !self.config.notify_rules {
+            return;
+        }
+        if !self.notes.allow(exe, std::time::Instant::now()) {
+            return;
+        }
+        let more = std::mem::take(&mut self.notes.held_back);
+        let text = if more > 0 { format!("{text}\n(+{more} more not shown)") } else { text };
+        if let Some(tray) = self.tray.as_ref() {
+            if let Err(e) = tray.notify("Rule applied", &text) {
+                sys::log::write(&format!("couldn't show a notification: {e}"));
+            }
+        }
+    }
+
+    /// Notify for system rules the helper has just applied: a rule whose
+    /// applied process count went up since the last read.
+    fn notify_system_rules(&mut self) {
+        let now: HashMap<String, u32> = self
+            .helper
+            .status
+            .iter()
+            .filter(|s| s.state == sys::State::Applied)
+            .map(|s| (s.path.to_lowercase(), s.detail.parse().unwrap_or(1)))
+            .collect();
+        let Some(before) = self.system_applied.replace(now.clone()) else { return };
+        for (path, count) in now {
+            if before.get(&path).is_some_and(|&b| b >= count) {
+                continue;
+            }
+            let Some(rule) = self.helper.rules.iter().find(|r| r.path.eq_ignore_ascii_case(&path)).cloned() else {
+                continue;
+            };
+            let exe = rule.exe_name().to_string();
+            let what = describe(
+                rule.affinity.map(|m| m as usize),
+                rule.priority.map(from_system_priority),
+                self.system_mask,
+            );
+            self.notify_rule(&exe, format!("System rule for {exe}: {what}"));
+        }
+    }
+
+    fn toggle_notify(&mut self, cx: &mut Context<Self>) {
+        self.config.notify_rules = !self.config.notify_rules;
+        let on = self.config.notify_rules;
+        sys::log::write(if on { "rule notifications turned on" } else { "rule notifications turned off" });
+        match self.config.save() {
+            Ok(()) => self.set_status(
+                if on { "You'll get a notification when a rule is applied" } else { "Rule notifications are off" },
+                false,
+            ),
+            Err(e) => self.set_status(format!("Couldn't save: {e}"), true),
+        }
+        self.sync_tray();
+        cx.notify();
     }
 
     /// Explorer at `%LOCALAPPDATA%\AffinityTool` (app.log). The system
@@ -1400,12 +1482,23 @@ impl AffinityApp {
                     .text_color(rgb(MUTED))
                     .child(format!("SAVED RULES ({})", self.config.rules.len())),
             )
-            .child(checkbox(
-                "rules-enabled",
-                "Apply rules",
-                self.config.rules_enabled,
-                cx.listener(|this, _, _, cx| this.set_rules_enabled(!this.config.rules_enabled, cx)),
-            ));
+            .child(
+                div()
+                    .flex()
+                    .gap_4()
+                    .child(checkbox(
+                        "notify-rules",
+                        "Notify",
+                        self.config.notify_rules,
+                        cx.listener(|this, _, _, cx| this.toggle_notify(cx)),
+                    ))
+                    .child(checkbox(
+                        "rules-enabled",
+                        "Apply rules",
+                        self.config.rules_enabled,
+                        cx.listener(|this, _, _, cx| this.set_rules_enabled(!this.config.rules_enabled, cx)),
+                    )),
+            );
         div().flex().flex_col().gap_2().child(header).child(body)
     }
 }
@@ -1535,6 +1628,36 @@ impl Render for AffinityApp {
 }
 
 /// System rules have no Realtime (see `affinity_helper::Priority`).
+/// Keeps rule notifications from flooding the notification centre when a
+/// program restarts in a loop: each program at most once a minute, and at
+/// most `PER_MINUTE` in all. Held-back ones are counted into the next.
+#[derive(Default)]
+struct Notes {
+    per_exe: HashMap<String, std::time::Instant>,
+    recent: std::collections::VecDeque<std::time::Instant>,
+    held_back: u32,
+}
+
+impl Notes {
+    const PER_EXE: Duration = Duration::from_secs(60);
+    const PER_MINUTE: usize = 3;
+
+    /// Whether to show a notification for `exe` now.
+    fn allow(&mut self, exe: &str, now: std::time::Instant) -> bool {
+        let minute = Duration::from_secs(60);
+        self.recent.retain(|t| now.duration_since(*t) < minute);
+        self.per_exe.retain(|_, t| now.duration_since(*t) < Self::PER_EXE);
+        let key = exe.to_lowercase();
+        if self.per_exe.contains_key(&key) || self.recent.len() >= Self::PER_MINUTE {
+            self.held_back += 1;
+            return false;
+        }
+        self.per_exe.insert(key, now);
+        self.recent.push_back(now);
+        true
+    }
+}
+
 /// "cores 0-3, High", for logs and notifications.
 fn describe(mask: Option<usize>, priority: Option<Priority>, system: usize) -> String {
     let mut parts = Vec::new();
@@ -1731,4 +1854,34 @@ fn main() {
             cx.activate(true);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn notifications_are_rate_limited() {
+        let mut n = Notes::default();
+        let t = Instant::now();
+        // Each program at most once a minute.
+        assert!(n.allow("game.exe", t));
+        assert!(!n.allow("GAME.EXE", t + Duration::from_secs(10)));
+        assert!(n.allow("game.exe", t + Duration::from_secs(61)));
+        // At most three a minute in all; held-back ones are counted.
+        let mut n = Notes::default();
+        assert!(n.allow("a.exe", t));
+        assert!(n.allow("b.exe", t));
+        assert!(n.allow("c.exe", t));
+        assert!(!n.allow("d.exe", t));
+        assert_eq!(n.held_back, 1);
+        assert!(n.allow("d.exe", t + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn describes_cores_and_priority() {
+        assert_eq!(describe(Some(0b1111), Some(Priority::High), 0xffff), "cores 0-3, High");
+        assert_eq!(describe(None, None, 0xffff), "no change");
+    }
 }

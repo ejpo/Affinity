@@ -5,7 +5,19 @@ fn main() {
     // taskbar icon, and the tray icon is created from it too.
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/app.rc");
-    embed_resource::compile("assets/app.rc", embed_resource::NONE)
+    // Fill in the template and compile the copy in OUT_DIR.
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    let icon = std::path::Path::new(&env("CARGO_MANIFEST_DIR")).join("assets").join("icon.ico");
+    let rc = std::fs::read_to_string("assets/app.rc")
+        .expect("assets/app.rc")
+        .replace("@ICON@", &icon.display().to_string().replace('\\', "\\\\"))
+        .replace("@MAJOR@", &env("CARGO_PKG_VERSION_MAJOR"))
+        .replace("@MINOR@", &env("CARGO_PKG_VERSION_MINOR"))
+        .replace("@PATCH@", &env("CARGO_PKG_VERSION_PATCH"))
+        .replace("@VERSION@", &env("CARGO_PKG_VERSION"));
+    let out = std::path::Path::new(&env("OUT_DIR")).join("app.rc");
+    std::fs::write(&out, rc).expect("write app.rc");
+    embed_resource::compile(&out, embed_resource::NONE)
         .manifest_optional()
         .unwrap();
 

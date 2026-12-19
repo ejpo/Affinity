@@ -1,1 +1,31 @@
-1 ICON "icon.ico"
+// Template: build.rs fills in @ICON@, @MAJOR@, @MINOR@, @PATCH@ and
+// @VERSION@ from Cargo.toml and compiles the result.
+
+1 ICON "@ICON@"
+
+// Windows shows FileDescription as the app's name in notifications, Task
+// Manager and file properties.
+1 VERSIONINFO
+FILEVERSION @MAJOR@,@MINOR@,@PATCH@,0
+PRODUCTVERSION @MAJOR@,@MINOR@,@PATCH@,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Affinity"
+      VALUE "FileVersion", "@VERSION@"
+      VALUE "ProductName", "Affinity"
+      VALUE "ProductVersion", "@VERSION@"
+      VALUE "CompanyName", "Ethan O'Donnell"
+      VALUE "LegalCopyright", "Copyright (c) 2026 Ethan O'Donnell. MIT License."
+      VALUE "OriginalFilename", "affinity_tool.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
