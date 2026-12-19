@@ -90,6 +90,9 @@ struct AffinityApp {
     /// newer or rebuilt Affinity): offer to update it. Checked at startup
     /// and after each helper command, not every pass.
     helper_outdated: bool,
+    /// With the helper set to run only while Affinity runs: when Affinity
+    /// last started its task, and the error if that failed.
+    helper_start: Option<(std::time::Instant, Option<String>)>,
     status: Option<Status>,
 
     hwnd: Option<Hwnd>,
@@ -158,6 +161,7 @@ impl AffinityApp {
             helper: sys::HelperState::read(),
             helper_busy: false,
             helper_outdated: false,
+            helper_start: None,
             status: None,
             hwnd: None,
             window: None,
@@ -190,6 +194,7 @@ impl AffinityApp {
     /// Take a fresh process snapshot: enforce rules on new PIDs, refilter.
     fn ingest(&mut self, procs: Vec<ProcInfo>, cx: &mut Context<Self>) {
         self.helper = sys::HelperState::read();
+        self.maybe_start_helper(cx);
         let live: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
         self.enforced.retain(|pid, _| live.contains(pid));
         self.failed.retain(|pid, _| live.contains(pid));
@@ -382,6 +387,46 @@ impl AffinityApp {
         if self.helper_outdated {
             sys::log::write("the installed system helper differs from the one next to Affinity.exe");
         }
+    }
+
+    /// With the helper set to run only while Affinity runs, start its task
+    /// whenever it isn't running: at startup, and if it stops while Affinity
+    /// is open. No UAC prompt: the task lets logged-on users run it (and
+    /// nothing more). At most every 30 seconds.
+    fn maybe_start_helper(&mut self, cx: &mut Context<Self>) {
+        const RETRY: Duration = Duration::from_secs(30);
+        if !self.helper.installed || self.helper.mode != sys::Mode::WithApp || self.helper.running || self.helper_busy {
+            return;
+        }
+        if self.helper_start.as_ref().is_some_and(|(at, _)| at.elapsed() < RETRY) {
+            return;
+        }
+        self.helper_start = Some((std::time::Instant::now(), None));
+        sys::log::write("starting the system helper's task (it runs only while Affinity runs)");
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async { sys::task::start() }).await;
+            if let Err(e) = &result {
+                sys::log::write(&format!("couldn't start the helper's task: {e}"));
+            }
+            let _ = this.update(cx, |this, cx| {
+                if let Some((_, error)) = this.helper_start.as_mut() {
+                    *error = result.err();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Switch the helper between running only while Affinity runs and
+    /// running from boot (UAC prompt, like a rule change).
+    fn set_helper_mode(&mut self, mode: sys::Mode, cx: &mut Context<Self>) {
+        let Some(exe) = self.helper.exe.clone() else { return };
+        let done = match mode {
+            sys::Mode::WithApp => "The helper now runs only while Affinity runs",
+            sys::Mode::Always => "The helper now runs from boot",
+        };
+        self.run_helper(PathBuf::from(exe), vec!["set-mode".into(), mode.as_str().into()], done, cx);
     }
 
     /// Install the helper next to Affinity.exe over the installed one,
@@ -1145,14 +1190,39 @@ impl AffinityApp {
             ))
         } else {
             let version = self.helper.version.clone().unwrap_or_else(|| "?".into());
+            let with_app = self.helper.mode == sys::Mode::WithApp;
             let state = if self.helper_busy {
                 note("Waiting for administrator approval…".into(), MUTED)
             } else if self.helper.running {
                 note(format!("Helper running as SYSTEM · v{version}"), OK)
+            } else if with_app {
+                match self.helper_start.as_ref().and_then(|(_, e)| e.as_ref()) {
+                    Some(e) => note(format!("Couldn't start the helper: {e}"), ERROR),
+                    None => note("Starting the helper…".into(), MUTED),
+                }
             } else {
                 note("Helper installed but not running. It starts with Windows.".into(), WARN)
             };
-            let mut col = div().flex().flex_col().gap_1().child(state);
+            let mode_toggle = checkbox(
+                "helper-with-app",
+                "Run the helper only while Affinity runs",
+                with_app,
+                cx.listener(move |this, _, _, cx| {
+                    let next = if with_app { sys::Mode::Always } else { sys::Mode::WithApp };
+                    this.set_helper_mode(next, cx)
+                }),
+            );
+            let mode_note = note(
+                if with_app {
+                    "System rules apply while Affinity is open, including in the tray. The helper stops a few \
+                     seconds after you quit Affinity; processes keep the cores it set."
+                } else {
+                    "System rules apply from boot, before anyone logs on, whether or not Affinity is open."
+                }
+                .into(),
+                MUTED,
+            );
+            let mut col = div().flex().flex_col().gap_1().child(state).child(mode_toggle).child(mode_note);
             let version_differs = self.helper.version.as_deref() != Some(sys::VERSION);
             if (self.helper_outdated || version_differs) && !self.helper_busy {
                 let text = if version_differs {
@@ -1549,6 +1619,10 @@ fn main() {
     // SeDebugPrivilege and friends. (Services are the helper's job.)
     if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
         sys::log::set_file(PathBuf::from(dir).join("AffinityTool").join("app.log"));
+    }
+    // Tells a system helper set to run only while Affinity runs that we do.
+    if let Err(e) = sys::presence::hold() {
+        sys::log::write(&format!("couldn't create the running marker: {e}"));
     }
     if let Err(e) = win::drop_unneeded_privileges() {
         sys::log::write(&format!("couldn't drop privileges: {e}"));

@@ -15,7 +15,7 @@ Decisions (Ethan, 2026-12-19):
   `panic = "abort"` stays, and tests keep running against the optimized
   release build.
 
-- [ ] **CI speed-ups.**
+- [x] **CI speed-ups.**
   - The Release job reuses the build job's tested exes instead of
     compiling again.
   - Save the build cache only from `main` (PRs restore it but don't
@@ -23,16 +23,16 @@ Decisions (Ethan, 2026-12-19):
   - `cache-on-failure`, so a build that fails its tests still saves its
     compiled dependencies.
   - Try `rust-lld`; keep it only if it's faster and the exes don't grow.
-- [ ] **Dependabot.** `.github/dependabot.yml` for Cargo and GitHub
+- [x] **Dependabot.** `.github/dependabot.yml` for Cargo and GitHub
   Actions, weekly, grouped (`gpui*`, `windows*`, the rest; Actions
   together). Also regenerate `assets/THIRD_PARTY_LICENSES.txt` when
   dependencies change: a CI check that fails if it's out of date.
-- [ ] **Updating the helper in place.** The app only offers to reinstall
+- [x] **Updating the helper in place.** The app only offers to reinstall
   the helper when the versions differ, so a rebuilt helper with the same
   version needs `affinity-helper.exe install` run by hand (it keeps the
   rules). Turning the helper off and on also works but deletes the rules.
   Compare a hash of the exe instead of the version.
-- [ ] **Stop the system helper when Affinity quits** (a setting, on by
+- [x] **Stop the system helper when Affinity quits** (a setting, on by
   default). Today the helper runs from boot whether or not Affinity is
   open. With this on, quitting Affinity (Quit, not closing to the tray)
   stops the helper, and starting Affinity starts it again, so the SYSTEM

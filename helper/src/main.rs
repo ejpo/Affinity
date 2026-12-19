@@ -5,6 +5,7 @@
 //!   install             (administrator) copy to Program Files, register and start the task
 //!   uninstall           (administrator) stop and remove the task, settings and copy
 //!   set-rules RULE...   (administrator) replace the system rules
+//!   set-mode MODE       (administrator) with-app (only while Affinity runs) or always
 //!
 //! Affinity runs `install`, `uninstall` and `set-rules` through a UAC prompt
 //! and reads the exit code (see `affinity_helper::Exit`). The UAC prompt's
@@ -18,7 +19,7 @@
 
 mod run;
 mod sec;
-mod task;
+
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,7 +28,7 @@ use windows::Win32::Storage::FileSystem::{DeleteFileW, MOVEFILE_DELAY_UNTIL_REBO
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
 use windows::core::{HSTRING, PCWSTR};
 
-use affinity_helper::{Exit, HELPER_EXE, HELPER_LOG, SystemRule, VERSION, log, reg, same_path};
+use affinity_helper::{Exit, HELPER_EXE, HELPER_LOG, Mode, SystemRule, VERSION, log, reg, same_path, task};
 
 fn main() {
     // Only ever load DLLs from System32, never from next to this exe.
@@ -50,6 +51,7 @@ fn main() {
         "install" => install(),
         "uninstall" => uninstall(),
         "set-rules" => set_rules(&args[1..]),
+        "set-mode" => set_mode(args.get(1).map(String::as_str)),
         _ => Exit::Usage,
     };
     log::write(&format!("{command} finished: {} (exit {})", exit.message(), exit as i32));
@@ -122,21 +124,58 @@ fn install() -> Exit {
         return fail(Exit::UnsafeLocation, "unsafe installed exe", e);
     }
 
+    // Keep the rules and the mode across updates; a first install, or a
+    // helper from before modes existed, gets the default.
     let rules = reg::read_multi(reg::VALUE_RULES).unwrap_or_default();
+    let mode = Mode::stored().unwrap_or_default();
     let wrote = reg::write_multi(reg::VALUE_RULES, &rules)
+        .and_then(|_| reg::write_string(reg::VALUE_MODE, mode.as_str()))
         .and_then(|_| reg::write_string(reg::VALUE_VERSION, VERSION))
         .and_then(|_| reg::write_string(reg::VALUE_EXE, &path_str(&dest)));
     if let Err(e) = wrote {
         return fail(Exit::Registry, &format!("couldn't write HKLM\\{}", reg::KEY), e);
     }
-    log::write(&format!("settings written to HKLM\\{} ({} existing rules kept)", reg::KEY, rules.len()));
-    if let Err(e) = task::register(&dest) {
+    log::write(&format!(
+        "settings written to HKLM\\{} ({} existing rules kept, mode {})",
+        reg::KEY,
+        rules.len(),
+        mode.as_str()
+    ));
+    if let Err(e) = task::register(&dest, mode) {
         return fail(Exit::Task, "couldn't register the task", e);
     }
+    // Started now either way. With-app: Affinity is open (it ran this
+    // command), and the helper stops by itself once Affinity closes.
     if let Err(e) = task::start() {
         return fail(Exit::Task, "couldn't start the task", e);
     }
     log::write(&format!("task \"{}\" registered and started", affinity_helper::TASK_NAME));
+    Exit::Ok
+}
+
+/// Switch between running only while Affinity runs and running from boot.
+/// Re-registers the task with the matching trigger and permissions.
+fn set_mode(arg: Option<&str>) -> Exit {
+    if !sec::is_elevated() {
+        return Exit::NotAdmin;
+    }
+    let Some(mode) = arg.and_then(Mode::parse) else {
+        return fail(Exit::Usage, "set-mode needs with-app or always", arg.unwrap_or("nothing"));
+    };
+    let Some(exe) = reg::read_string(reg::VALUE_EXE) else {
+        return fail(Exit::Usage, "can't set the mode", "the helper isn't installed");
+    };
+    if let Err(e) = reg::write_string(reg::VALUE_MODE, mode.as_str()) {
+        return fail(Exit::Registry, "couldn't save the mode", e);
+    }
+    if let Err(e) = task::register(Path::new(&exe), mode) {
+        return fail(Exit::Task, "couldn't re-register the task", e);
+    }
+    // Already running is fine (the task ignores a second start).
+    if let Err(e) = task::start() {
+        return fail(Exit::Task, "couldn't start the task", e);
+    }
+    log::write(&format!("mode set to {}", mode.as_str()));
     Exit::Ok
 }
 

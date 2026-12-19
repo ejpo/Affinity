@@ -1,4 +1,4 @@
-//! The Task Scheduler task that runs the helper as SYSTEM from boot.
+//! The Task Scheduler task that runs the helper as SYSTEM.
 
 use std::path::Path;
 
@@ -13,7 +13,7 @@ use windows::Win32::System::TaskScheduler::{
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{BSTR, HRESULT};
 
-use affinity_helper::TASK_NAME;
+use crate::{Mode, TASK_NAME};
 
 struct Com(bool);
 
@@ -52,7 +52,19 @@ fn existing() -> windows::core::Result<Option<IRegisteredTask>> {
     }
 }
 
-fn register_xml(xml: String, flags: i32) -> windows::core::Result<()> {
+/// Who may do what with the task. Administrators and SYSTEM: everything.
+/// With `Mode::WithApp`, logged-on users may also read and run it, so a
+/// standard Affinity can start it without a UAC prompt. Running it only
+/// ever starts the fixed exe in Program Files with `run`, which applies the
+/// rules administrators approved; users can't change, stop or delete it.
+fn task_sddl(mode: Mode) -> &'static str {
+    match mode {
+        Mode::WithApp => "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;GRGX;;;AU)",
+        Mode::Always => "D:P(A;;FA;;;BA)(A;;FA;;;SY)",
+    }
+}
+
+fn register_xml(xml: String, flags: i32, sddl: &str) -> windows::core::Result<()> {
     let folder = root_folder()?;
     let none = VARIANT::default();
     unsafe {
@@ -63,7 +75,7 @@ fn register_xml(xml: String, flags: i32) -> windows::core::Result<()> {
             &none,
             &none,
             TASK_LOGON_SERVICE_ACCOUNT,
-            &none,
+            &VARIANT::from(sddl),
         )
     }
     .map(|_| ())
@@ -73,20 +85,22 @@ fn register_xml(xml: String, flags: i32) -> windows::core::Result<()> {
 }
 
 /// Create or replace the task. Needs administrator.
-pub fn register(exe: &Path) -> Result<(), String> {
+pub fn register(exe: &Path, mode: Mode) -> Result<(), String> {
     let _com = Com::init();
-    register_xml(task_xml(&exe.display().to_string()), TASK_CREATE_OR_UPDATE.0).map_err(|e| e.message())
+    register_xml(task_xml(&exe.display().to_string(), mode), TASK_CREATE_OR_UPDATE.0, task_sddl(mode))
+        .map_err(|e| e.message())
 }
 
 /// Check the task definition without registering it (no admin needed).
 #[cfg(test)]
-pub fn validate(exe: &str) -> Result<(), String> {
+pub fn validate(exe: &str, mode: Mode) -> Result<(), String> {
     use windows::Win32::System::TaskScheduler::TASK_VALIDATE_ONLY;
     let _com = Com::init();
-    register_xml(task_xml(exe), TASK_VALIDATE_ONLY.0).map_err(|e| e.message())
+    register_xml(task_xml(exe, mode), TASK_VALIDATE_ONLY.0, task_sddl(mode)).map_err(|e| e.message())
 }
 
-/// Start the task now (it otherwise starts at the next boot).
+/// Start the task now. Needs administrator or, with `Mode::WithApp`, any
+/// logged-on user (see `task_sddl`). Already running is fine.
 pub fn start() -> Result<(), String> {
     let _com = Com::init();
     let task = existing().map_err(|e| e.message())?.ok_or("the task isn't registered")?;
@@ -123,15 +137,21 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// The task definition. Notes on the non-default settings:
-/// - Runs as SYSTEM (S-1-5-18) from boot, so rules apply before anyone logs on.
+/// - Runs as SYSTEM (S-1-5-18). With `Mode::Always`, from boot, so rules
+///   apply before anyone logs on. With `Mode::WithApp` there's no trigger:
+///   Affinity starts it.
 /// - No `RequiredPrivileges`: Task Scheduler only accepts it for LOCAL SERVICE
 ///   and NETWORK SERVICE tasks. The helper removes every privilege but two
 ///   itself, before it does anything else (`sec::keep_only_privileges`).
 /// - `ExecutionTimeLimit PT0S`: the default (3 days) would stop it.
 /// - Battery settings: the defaults stop it, or never start it, on battery.
 /// - `RestartOnFailure`: start again if it ever crashes.
-fn task_xml(exe: &str) -> String {
+fn task_xml(exe: &str, mode: Mode) -> String {
     let exe = xml_escape(exe);
+    let triggers = match mode {
+        Mode::Always => "<Triggers>\n    <BootTrigger>\n      <Enabled>true</Enabled>\n    </BootTrigger>\n  </Triggers>",
+        Mode::WithApp => "<Triggers />",
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -139,11 +159,7 @@ fn task_xml(exe: &str) -> String {
     <Author>Affinity</Author>
     <Description>Affinity's optional system helper. Applies the system rules approved in Affinity (CPU cores and priority) to services and other processes Affinity can't change itself. Turn off "System helper" in Affinity to remove it.</Description>
   </RegistrationInfo>
-  <Triggers>
-    <BootTrigger>
-      <Enabled>true</Enabled>
-    </BootTrigger>
-  </Triggers>
+  {triggers}
   <Principals>
     <Principal id="Author">
       <UserId>S-1-5-18</UserId>
@@ -189,18 +205,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn xml_runs_as_system_from_boot() {
-        let xml = task_xml(r"C:\Program Files\A & B\affinity-helper.exe");
+    fn xml_runs_as_system_from_boot_only_when_always() {
+        let xml = task_xml(r"C:\Program Files\A & B\affinity-helper.exe", Mode::Always);
         assert!(xml.contains(r"<Command>C:\Program Files\A &amp; B\affinity-helper.exe</Command>"));
         assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
         assert!(xml.contains("<BootTrigger>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+
+        let xml = task_xml(r"C:\x.exe", Mode::WithApp);
+        assert!(!xml.contains("<BootTrigger>") && xml.contains("<Triggers />"));
+        assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
     }
 
-    /// Task Scheduler checks the definition without registering anything.
     #[test]
-    fn task_scheduler_accepts_the_definition() {
+    fn only_with_app_lets_users_run_it() {
+        assert!(task_sddl(Mode::WithApp).contains("(A;;GRGX;;;AU)"));
+        assert!(!task_sddl(Mode::Always).contains(";;;AU)"));
+        // Users never get more than read and run.
+        assert!(!task_sddl(Mode::WithApp).contains("(A;;FA;;;AU)"));
+    }
+
+    /// Task Scheduler checks both definitions, permissions included,
+    /// without registering anything.
+    #[test]
+    fn task_scheduler_accepts_both_definitions() {
         let exe = r"C:\Program Files\AffinityTool\affinity-helper.exe";
-        validate(exe).unwrap();
+        validate(exe, Mode::Always).unwrap();
+        validate(exe, Mode::WithApp).unwrap();
     }
 }
