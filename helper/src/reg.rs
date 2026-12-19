@@ -1,4 +1,4 @@
-//! `HKLM\SOFTWARE\Affinity`: system rules (written by the elevated
+//! `HKLM\SOFTWARE\AffinityTool`: system rules (written by the elevated
 //! `set-rules` command) and the helper's status (written by the helper).
 //! Anyone can read it; only administrators and SYSTEM can write it.
 
@@ -10,7 +10,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::core::HSTRING;
 
-pub const KEY: &str = r"SOFTWARE\Affinity";
+pub const KEY: &str = r"SOFTWARE\AffinityTool";
 /// REG_MULTI_SZ: one `SystemRule::to_line` per string.
 pub const VALUE_RULES: &str = "Rules";
 /// REG_MULTI_SZ: one `RuleStatus::to_line` per rule, written by the helper.

@@ -200,7 +200,7 @@ mod tests {
     /// Task Scheduler checks the definition without registering anything.
     #[test]
     fn task_scheduler_accepts_the_definition() {
-        let exe = r"C:\Program Files\Affinity\affinity-helper.exe";
+        let exe = r"C:\Program Files\AffinityTool\affinity-helper.exe";
         validate(exe).unwrap();
     }
 }

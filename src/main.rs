@@ -365,8 +365,17 @@ impl AffinityApp {
         self.helper_busy = true;
         self.set_status("Waiting for administrator approval…", false);
         cx.notify();
+        sys::log::write(&format!("running {} {} through UAC", exe.display(), args.join(" ")));
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { win::run_elevated(&exe, &args) }).await;
+            sys::log::write(&match &result {
+                Ok(None) => "UAC prompt cancelled".to_string(),
+                Ok(Some(code)) => format!(
+                    "helper exited with {code}: {}",
+                    sys::Exit::from_code(*code).map_or("unknown exit code", sys::Exit::message)
+                ),
+                Err(e) => format!("couldn't start it: {e}"),
+            });
             let _ = this.update(cx, |this, cx| {
                 this.helper_busy = false;
                 this.helper = sys::HelperState::read();
@@ -375,8 +384,12 @@ impl AffinityApp {
                     Ok(Some(0)) => this.set_status(done, false),
                     Ok(Some(code)) => this.set_status(
                         format!(
-                            "System helper: {}",
-                            sys::Exit::from_code(code).map_or("failed unexpectedly", sys::Exit::message)
+                            "System helper: {}. Details: {}",
+                            sys::Exit::from_code(code).map_or("failed unexpectedly", sys::Exit::message),
+                            sys::install_dir().map_or_else(
+                                || sys::HELPER_LOG.to_string(),
+                                |d| d.join(sys::HELPER_LOG).display().to_string()
+                            ),
                         ),
                         true,
                     ),
@@ -493,7 +506,11 @@ impl AffinityApp {
     }
 
     fn set_status(&mut self, text: impl Into<SharedString>, error: bool) {
-        self.status = Some(Status { text: text.into(), error });
+        let text = text.into();
+        if error {
+            sys::log::write(&format!("error shown: {text}"));
+        }
+        self.status = Some(Status { text, error });
     }
 
     fn apply_selected(&mut self, remember: bool, cx: &mut Context<Self>) {
@@ -1482,10 +1499,17 @@ fn main() {
     // Least privilege: keep only what changing priorities needs. Matters if
     // someone runs Affinity as administrator, where the token carries
     // SeDebugPrivilege and friends. (Services are the helper's job.)
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        sys::log::set_file(PathBuf::from(dir).join("AffinityTool").join("app.log"));
+    }
     if let Err(e) = win::drop_unneeded_privileges() {
-        eprintln!("couldn't drop privileges: {e}");
+        sys::log::write(&format!("couldn't drop privileges: {e}"));
     }
     let elevated = win::is_elevated();
+    sys::log::write(&format!("Affinity v{} started, elevated: {elevated}", env!("CARGO_PKG_VERSION")));
+    if let Err(e) = sys::elevation() {
+        sys::log::write(&format!("couldn't check for administrator rights: {}", e.message()));
+    }
 
     // A second launch just asks the running instance to show its window.
     let win::Instance::First(show_signal) = win::claim_single_instance() else {

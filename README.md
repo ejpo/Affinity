@@ -41,17 +41,25 @@
 Services such as `audiodg.exe` (the Windows audio engine, run by LOCAL SERVICE) refuse changes from other programs, even ones run as administrator. Windows only lets a process with `SeDebugPrivilege` change them. Affinity itself never runs elevated, so for those processes there's an optional helper:
 
 - **Turning it on:** tick **System helper** under *System rules*. A UAC prompt asks for administrator approval. On approval:
-  - `affinity-helper.exe` is copied into `C:\Program Files\Affinity`;
-  - a Task Scheduler task, *Affinity system helper*, is registered to run it as SYSTEM from boot.
+  - `affinity-helper.exe` is copied into `C:\Program Files\AffinityTool`;
+  - a Task Scheduler task, *AffinityTool system helper*, is registered to run it as SYSTEM from boot.
 - **Using it:** select a process Affinity can't change and press **Apply as system rule**. Each new or removed system rule asks for administrator approval; the prompt's details show the exact rule. The helper applies it within a few seconds, and again every time that program starts, before anyone logs on.
+- **Keeping it applied:** every 2 seconds the helper checks that each process it changed still matches its rule, and puts it back if something else (another tool, Task Manager) has changed it. Each correction is logged. If a process is changed back more than 5 times in a minute, the helper stops correcting it and marks the rule *Failed: something else keeps changing it*, so two tools never fight forever. While a system rule exists, changing that process by hand is undone within 2 seconds; edit or remove the rule instead.
+- **At startup:** no UAC prompt. The helper starts as SYSTEM at boot, before anyone logs on, and *Start with Windows* starts Affinity itself as a standard program. Administrator approval is only needed when you turn the helper on or off, or add, change or remove a system rule.
 - **Turning it off:** untick the box (one more UAC prompt). This removes the task, the system rules and the copied exe.
 - **Status:** the *System rules* list shows whether the helper is running, and for each rule whether it was applied, is waiting for the program to start, or failed and why.
+
+### Logs
+- **`C:\Program Files\AffinityTool\helper.log`:** what the system helper did: each install, uninstall and rule change, the privileges it kept, and the result for every process a system rule matched, with the reason when something failed. Only administrators can change it; anyone can read it. The helper only writes there after checking that only administrators can change the folder.
+- **`%LOCALAPPDATA%\AffinityTool\app.log`:** the app's side: startup, each helper command it ran through a UAC prompt with how the prompt was answered and the exit code, and any error shown in the window.
+
+Each log is moved to `*.old.log` once it passes 512 KB, so together they never take more than about 2 MB.
 
 How it's kept small and hard to misuse:
 - **A separate, tiny program.** The helper is a ~370 KB exe with no user interface and no third-party code beyond Microsoft's `windows` crate. The GPUI app is never elevated.
 - **Fewest privileges.** Before doing anything else, it permanently removes every privilege except two: `SeDebugPrivilege`, which it switches on only for the single call that opens a target process and off again straight after, and `SeChangeNotifyPrivilege`, which Windows requires. If either step fails, it exits. Task Scheduler can't restrict a SYSTEM task's privileges itself; it only allows that for LOCAL SERVICE and NETWORK SERVICE tasks.
 - **Limited access to targets.** Opened processes only ever get the right to set and query affinity and priority, never to read or write memory, inject code or start threads.
-- **Input only administrators can change.** Rules live in `HKLM\SOFTWARE\Affinity`, which standard users can read but not write. Nothing a standard program writes (`%APPDATA%`, files, the clipboard) can steer the helper, and there's no pipe or socket to talk to it.
+- **Input only administrators can change.** Rules live in `HKLM\SOFTWARE\AffinityTool`, which standard users can read but not write. Nothing a standard program writes (`%APPDATA%`, files, the clipboard) can steer the helper, and there's no pipe or socket to talk to it.
 - **Where it may act:**
   - Rules match a program's **full path**, not just its name.
   - The helper only acts on processes running at **high or system integrity** (services and programs run as administrator). A standard user can't start such a process, so they can't get the helper to act on a program of their choosing. Standard processes are left to Affinity's own rules.
@@ -93,7 +101,7 @@ Measured on the release build (Windows 11, Ryzen 7 7800X3D, 16 logical cores, ab
 
 Prebuilt releases are on the [Releases page](https://github.com/ejpo/Affinity/releases), with SHA-256 checksums:
 
-- **`Affinity-vX-setup.exe`:** an installer. It puts Affinity in `C:\Program Files\Affinity`, adds a Start menu entry and an uninstaller, and the uninstaller also removes the system helper if it's on. Installing needs administrator rights.
+- **`Affinity-vX-setup.exe`:** an installer. It puts Affinity in `C:\Program Files\AffinityTool`, adds a Start menu entry and an uninstaller, and the uninstaller also removes the system helper if it's on. Installing needs administrator rights.
 - **`Affinity-vX-windows-x64-portable.zip`:** nothing to install. Unzip anywhere and run `Affinity.exe`. Keep `affinity-helper.exe` next to it if you want the system helper; turning that on still copies the helper into Program Files, because a SYSTEM task must never run an exe that standard users can replace.
 
 Neither is code-signed, so Windows SmartScreen may say "Windows protected your PC" the first time. Choose **More info → Run anyway**. To check a download first, compare its hash with `SHA256SUMS.txt`:

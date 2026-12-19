@@ -11,8 +11,8 @@ use windows::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetAce,
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED, SE_PRIVILEGE_REMOVED,
-    TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES,
-    TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel, TokenPrivileges,
+    TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES,
+    TOKEN_QUERY, TokenIntegrityLevel, TokenPrivileges,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -59,9 +59,16 @@ fn sid_string(sid: PSID) -> Option<String> {
     }
 }
 
+/// True when running elevated. A failed check is logged and counts as not
+/// elevated, so a command that needs administrator rights refuses to run.
 pub fn is_elevated() -> bool {
-    let Some(token) = Token::own(TOKEN_QUERY) else { return false };
-    token.info(TokenElevation).is_some_and(|b| unsafe { (*b.as_ptr().cast::<TOKEN_ELEVATION>()).TokenIsElevated != 0 })
+    match affinity_helper::elevation() {
+        Ok(elevated) => elevated,
+        Err(e) => {
+            affinity_helper::log::write(&format!("couldn't check for administrator rights: {}", e.message()));
+            false
+        }
+    }
 }
 
 fn lookup(name: PCWSTR) -> Option<LUID> {
@@ -96,7 +103,6 @@ pub fn keep_only_privileges(keep: &[PCWSTR]) -> Result<(), String> {
 }
 
 /// Names of the privileges this token still holds, and whether each is on.
-#[cfg(test)]
 pub fn privileges() -> Vec<(String, bool)> {
     use windows::Win32::Security::LookupPrivilegeNameW;
     let Some(token) = Token::own(TOKEN_QUERY) else { return Vec::new() };
@@ -274,5 +280,17 @@ mod tests {
     fn reads_own_integrity_level() {
         let rid = integrity_rid(unsafe { GetCurrentProcess() }).unwrap();
         assert!(rid >= 0x2000, "rid {rid:#x}");
+    }
+
+    /// The elevation query itself must succeed: a failure used to be read
+    /// as "not elevated", which made every elevated command refuse to run.
+    /// Its answer must also match the token's integrity level, an
+    /// independent signal (high or above only when elevated).
+    #[test]
+    fn elevation_check_works_and_matches_integrity_level() {
+        let elevated = affinity_helper::elevation().expect("TokenElevation query failed");
+        let rid = integrity_rid(unsafe { GetCurrentProcess() }).unwrap();
+        assert_eq!(elevated, rid >= 0x3000, "elevated {elevated}, integrity {rid:#x}");
+        assert_eq!(is_elevated(), elevated);
     }
 }

@@ -18,7 +18,7 @@ AppPublisher=Ethan O'Donnell
 AppPublisherURL=https://github.com/ejpo/Affinity
 AppSupportURL=https://github.com/ejpo/Affinity/issues
 ; Program Files, so only administrators can change the installed files.
-DefaultDirName={autopf}\Affinity
+DefaultDirName={autopf}\AffinityTool
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
@@ -55,15 +55,19 @@ Filename: "{app}\Affinity.exe"; Description: "Start Affinity"; Flags: nowait pos
 ; Removes the optional system helper (its task and settings), if it was on.
 Filename: "{app}\affinity-helper.exe"; Parameters: "uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveSystemHelper"
 
+[UninstallDelete]
+; The system helper's log (helper.log, helper.old.log), written next to it.
+Type: files; Name: "{app}\helper*.log"
+
 [Code]
 const
-  HelperTask = 'Affinity system helper';
+  HelperTask = 'AffinityTool system helper';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   RunValue = 'AffinityTool';
 
 function HelperIsSetUp: Boolean;
 begin
-  Result := RegValueExists(HKLM64, 'SOFTWARE\Affinity', 'HelperPath');
+  Result := RegValueExists(HKLM64, 'SOFTWARE\AffinityTool', 'HelperPath');
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

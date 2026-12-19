@@ -2,18 +2,69 @@
 //! helper): the system-rule format, where rules and status are stored, and
 //! the limits every system rule must respect.
 //!
-//! System rules live in `HKLM\SOFTWARE\Affinity`. Only administrators and
+//! System rules live in `HKLM\SOFTWARE\AffinityTool`. Only administrators and
 //! SYSTEM can write there (Users can read it, and can't create keys under
 //! `HKLM\SOFTWARE`), so every change to a system rule needs a UAC prompt and
 //! nothing a standard process writes can steer the helper.
 
+pub mod log;
 pub mod reg;
+
+/// Whether this process runs with an elevated (administrator) token.
+///
+/// Shared by the app and the helper so they can't disagree. `TokenElevation`
+/// is a fixed-size class: Windows rejects any buffer that isn't exactly
+/// `size_of::<TOKEN_ELEVATION>()` with ERROR_BAD_LENGTH, so the size must be
+/// exact, and a failure is returned rather than read as "not elevated".
+pub fn elevation() -> windows::core::Result<bool> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0;
+        let result = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        result.map(|()| elevation.TokenIsElevated != 0)
+    }
+}
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// File name of the helper exe, next to `Affinity.exe` and once installed.
 pub const HELPER_EXE: &str = "affinity-helper.exe";
+/// Folder in Program Files the helper (and the installer) installs into.
+/// Not "Affinity": that folder belongs to Serif's Affinity apps.
+pub const INSTALL_DIR: &str = "AffinityTool";
+/// The helper's log, in its install folder.
+pub const HELPER_LOG: &str = "helper.log";
 /// Task Scheduler task that runs the helper as SYSTEM.
-pub const TASK_NAME: &str = "Affinity system helper";
+pub const TASK_NAME: &str = "AffinityTool system helper";
+
+/// Program Files, as Windows records it (not from the environment, which
+/// whoever started the process controls).
+pub fn program_files() -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None).ok()?;
+        let path = p.to_string().ok().map(std::path::PathBuf::from);
+        CoTaskMemFree(Some(p.0.cast()));
+        path
+    }
+}
+
+/// Where the helper installs: `Program Files\AffinityTool`.
+pub fn install_dir() -> Option<std::path::PathBuf> {
+    program_files().map(|p| p.join(INSTALL_DIR))
+}
 /// Seconds between the helper's passes over the process list.
 pub const PASS_SECS: u64 = 2;
 /// The helper refreshes its heartbeat at least this often...
@@ -322,7 +373,7 @@ mod tests {
         let bad = [
             r"C:\Windows\System32\csrss.exe|0x1|-",
             r"C:\Windows\System32\LSASS.EXE|-|High",
-            r"C:\Program Files\Affinity\affinity-helper.exe|0x1|-",
+            r"C:\Program Files\AffinityTool\affinity-helper.exe|0x1|-",
             r"audiodg.exe|0x1|-",
             r"\\server\share\x.exe|0x1|-",
             r"C:\Windows\..\x.exe|0x1|-",

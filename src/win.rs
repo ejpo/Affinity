@@ -15,8 +15,8 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{
     AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeNameW, LookupPrivilegeValueW,
     PSECURITY_DESCRIPTOR, SE_CHANGE_NOTIFY_NAME, SE_INC_BASE_PRIORITY_NAME, SE_PRIVILEGE_REMOVED,
-    SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
-    TokenElevation, TokenPrivileges, TokenUser,
+    SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    TokenPrivileges, TokenUser,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
@@ -86,21 +86,9 @@ impl Drop for Token {
 }
 
 /// True when running with an elevated (administrator) token.
+/// Shares the helper's check, so the app and the helper can't disagree.
 pub fn is_elevated() -> bool {
-    let Some(token) = Token::open(TOKEN_QUERY) else { return false };
-    let mut elevation = TOKEN_ELEVATION::default();
-    let mut len = 0;
-    let ok = unsafe {
-        GetTokenInformation(
-            token.0,
-            TokenElevation,
-            Some((&raw mut elevation).cast()),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut len,
-        )
-    }
-    .is_ok();
-    ok && elevation.TokenIsElevated != 0
+    affinity_helper::elevation().unwrap_or(false)
 }
 
 /// Privileges Affinity may use. Everything else is removed from the token at
