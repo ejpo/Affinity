@@ -65,6 +65,12 @@ Measured on the release build (Windows 11, Ryzen 7 7800X3D, 16 logical cores, ab
 
 Prebuilt releases are on the [Releases page](https://github.com/ejpo/Affinity/releases): a single `.exe`, or a `.zip` that also contains the license files, with SHA-256 checksums. Nothing needs installing; run the exe.
 
+The exe isn't code-signed, so the first time you run it Windows SmartScreen may say "Windows protected your PC". Choose **More info → Run anyway**. To check the download first, compare its hash with `SHA256SUMS.txt`:
+
+```powershell
+(Get-FileHash .\Affinity-v0.1.0-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
+```
+
 ## Building
 
 Install Rust (MSVC toolchain) and the Visual Studio C++ build tools with a Windows SDK, then:
