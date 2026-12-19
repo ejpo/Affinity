@@ -61,6 +61,10 @@ Measured on the release build (Windows 11, Ryzen 7 7800X3D, 16 logical cores, ab
 - A GPU with Direct3D 11 support (any GPU from the last decade).
 - Administrator rights only if you want to change system processes or use Realtime priority.
 
+## Download
+
+Prebuilt releases are on the [Releases page](https://github.com/ejpo/Affinity/releases): a single `.exe`, or a `.zip` that also contains the license files, with SHA-256 checksums. Nothing needs installing; run the exe.
+
 ## Building
 
 Install Rust (MSVC toolchain) and the Visual Studio C++ build tools with a Windows SDK, then:
@@ -76,6 +80,12 @@ Run the tests with:
 ```powershell
 cargo test
 ```
+
+### CI and releases
+
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds and tests every pull request on Windows. Compiler warnings count as errors. `main` is protected: changes land only through a pull request whose **Build and test** check passes.
+
+Each push to `main` builds again and publishes a release tagged with the version in `Cargo.toml` (e.g. `v0.1.0`). If that version is already released, the run skips publishing and leaves a notice, so **bump `version` in `Cargo.toml` in the PR that should ship a new release.**
 
 ### Regenerating assets
 
@@ -106,6 +116,7 @@ cargo test
 | `build.rs` | Embeds the icon and records the rustc and GPUI versions for the About panel |
 | `assets/` | Icon sources, resource script, generated third-party licenses |
 | `tools/icongen/` | Standalone SVG-to-ICO renderer, not part of the app |
+| `.github/workflows/ci.yml` | CI build and test for pull requests, and releases from `main` |
 
 ## Limitations
 
