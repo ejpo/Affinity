@@ -1,5 +1,5 @@
 ; Affinity installer (Inno Setup 6). CI builds it with:
-;   ISCC.exe /DAppVersion=0.2.0 /DBinDir=..\target\release installer\affinity.iss
+;   ISCC.exe /DAppVersion=0.3.0 /DBinDir=..\target\release installer\affinity.iss
 ; Paths are relative to this file.
 
 #ifndef AppVersion

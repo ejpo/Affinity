@@ -122,7 +122,7 @@ Prebuilt releases are on the [Releases page](https://github.com/ejpo/Affinity/re
 Neither is code-signed, so Windows SmartScreen may say "Windows protected your PC" the first time. Choose **More info → Run anyway**. To check a download first, compare its hash with `SHA256SUMS.txt`:
 
 ```powershell
-(Get-FileHash .\Affinity-v0.2.0-setup.exe -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\Affinity-v0.3.0-setup.exe -Algorithm SHA256).Hash.ToLower()
 ```
 
 ## Building
@@ -144,7 +144,7 @@ cargo test --release --workspace
 The installer is built with [Inno Setup 6](https://jrsoftware.org/isinfo.php) from [`installer/affinity.iss`](installer/affinity.iss):
 
 ```powershell
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.2.0 installer\affinity.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.3.0 installer\affinity.iss
 ```
 
 ### CI and releases

@@ -4,7 +4,7 @@ members = [".", "helper"]
 exclude = ["tools/icongen"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 authors = ["Ethan O'Donnell"]
 
 [package]
