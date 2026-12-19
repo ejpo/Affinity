@@ -1,0 +1,40 @@
+[package]
+name = "affinity-helper"
+version.workspace = true
+authors.workspace = true
+edition = "2024"
+description = "Affinity's optional system helper: applies administrator-approved CPU affinity and priority rules to services."
+license = "MIT"
+publish = false
+
+# The library part (rule format, limits, registry layout) is shared with the
+# app; the binary is the helper itself. Its only dependency is Microsoft's
+# `windows` crate.
+[lib]
+name = "affinity_helper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "affinity-helper"
+path = "src/main.rs"
+
+[dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+] }
+
+[build-dependencies]
+embed-resource = "3"

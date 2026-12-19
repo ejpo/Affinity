@@ -2,17 +2,18 @@
 //! change their CPU affinity mask and priority class.
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess,
     GetPriorityClass, GetProcessAffinityMask, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
-    NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, REALTIME_PRIORITY_CLASS,
-    SetPriorityClass, SetProcessAffinityMask,
+    NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, QueryFullProcessImageNameW,
+    REALTIME_PRIORITY_CLASS, SetPriorityClass, SetProcessAffinityMask,
 };
+use windows::core::PWSTR;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Priority {
@@ -141,24 +142,58 @@ pub fn list_processes() -> Vec<ProcInfo> {
     out
 }
 
+#[derive(Clone, Debug)]
+pub struct ApplyError {
+    pub message: String,
+    /// Windows refused access: usually fixed by running as administrator.
+    pub access_denied: bool,
+}
+
+impl ApplyError {
+    fn new(prefix: &str, e: windows::core::Error) -> Self {
+        Self {
+            message: format!("{prefix}{}", e.message().trim()),
+            access_denied: e.code() == E_ACCESSDENIED,
+        }
+    }
+}
+
+impl std::fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Apply an affinity mask and/or priority class to a process.
-pub fn apply(pid: u32, affinity: Option<usize>, priority: Option<Priority>) -> Result<(), String> {
+pub fn apply(pid: u32, affinity: Option<usize>, priority: Option<Priority>) -> Result<(), ApplyError> {
+    if affinity == Some(0) {
+        return Err(ApplyError { message: "Select at least one core".into(), access_denied: false });
+    }
     let handle = open(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION)
-        .map_err(|e| e.message().trim().to_string())?;
+        .map_err(|e| ApplyError::new("", e))?;
     unsafe {
         if let Some(mask) = affinity {
-            if mask == 0 {
-                return Err("Select at least one core".into());
-            }
-            SetProcessAffinityMask(handle.0, mask)
-                .map_err(|e| format!("Affinity: {}", e.message().trim()))?;
+            SetProcessAffinityMask(handle.0, mask).map_err(|e| ApplyError::new("Affinity: ", e))?;
         }
         if let Some(p) = priority {
-            SetPriorityClass(handle.0, p.class())
-                .map_err(|e| format!("Priority: {}", e.message().trim()))?;
+            SetPriorityClass(handle.0, p.class()).map_err(|e| ApplyError::new("Priority: ", e))?;
         }
     }
     Ok(())
+}
+
+/// Full path of a process's exe, if Windows will say (needs only query access).
+pub fn image_path(pid: u32) -> Option<String> {
+    let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    unsafe { QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.ok()?;
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// Whether this process may change that process's affinity and priority.
+pub fn can_change(pid: u32) -> bool {
+    open(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION).is_ok()
 }
 
 /// Compact human form of a mask, e.g. "0-3, 8, 10-11".
@@ -207,5 +242,7 @@ mod tests {
         apply(pid, Some(sys), Some(Priority::Normal)).unwrap();
         assert_eq!(me().affinity, Some(sys));
         assert!(apply(pid, Some(0), None).is_err());
+        assert!(can_change(pid));
+        assert!(image_path(pid).is_some_and(|p| p.to_lowercase().ends_with(".exe")));
     }
 }
