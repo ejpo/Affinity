@@ -1,0 +1,1197 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod about;
+mod config;
+mod proc;
+mod tray;
+mod win;
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::time::Duration;
+
+use gpui::{
+    AnyWindowHandle, App, Bounds, Context, Div, ElementInputHandler, EntityInputHandler, FocusHandle, Hsla,
+    KeyDownEvent, MouseButton, Pixels, Point, SharedString, Stateful, TitlebarOptions, UTF16Selection, Window,
+    WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size, uniform_list,
+};
+
+use about::AboutTab;
+use config::{Config, Rule};
+use proc::{Priority, ProcInfo, format_mask};
+use tray::{RuleLine, Tray, TrayCmd};
+use win::Hwnd;
+
+const REFRESH: Duration = Duration::from_secs(2);
+
+/// What a process looked like before a saved rule changed it, so turning
+/// rules off can put it back.
+struct Original {
+    exe: String,
+    affinity: Option<usize>,
+    priority: Option<Priority>,
+}
+
+// Palette
+const BG: u32 = 0x1b1c1f;
+const PANEL: u32 = 0x232428;
+const SURFACE: u32 = 0x2c2e33;
+const HOVER: u32 = 0x34363c;
+const BORDER: u32 = 0x36383e;
+const SELECTED: u32 = 0x2f3f5e;
+const ACCENT: u32 = 0x4c8dff;
+const TEXT: u32 = 0xe8e9eb;
+const MUTED: u32 = 0x8e939b;
+const ERROR: u32 = 0xff7373;
+const OK: u32 = 0x5fd38d;
+
+struct Status {
+    text: SharedString,
+    error: bool,
+}
+
+struct AffinityApp {
+    focus: FocusHandle,
+    procs: Vec<ProcInfo>,
+    /// Indices into `procs` that match the filter.
+    visible: Vec<usize>,
+    filter: String,
+    /// Byte range of `filter` that an IME is still composing.
+    marked: Option<Range<usize>>,
+    system_mask: usize,
+
+    selected: Option<(u32, String)>,
+    edit_mask: usize,
+    edit_priority: Option<Priority>,
+
+    config: Config,
+    /// PIDs a saved rule has been applied to (or tried: `None` = failed),
+    /// with their previous settings.
+    enforced: HashMap<u32, Option<Original>>,
+    autostart: bool,
+    status: Option<Status>,
+
+    hwnd: Option<Hwnd>,
+    window: Option<AnyWindowHandle>,
+    /// False until GPUI has applied the initial window placement.
+    placed: bool,
+    tray: Option<Tray>,
+
+    menu_open: bool,
+    about: Option<AboutTab>,
+    /// Expanded group in the third-party licenses list.
+    about_expanded: Option<usize>,
+}
+
+impl AffinityApp {
+    fn new(show_signal: win::ShowSignal, cx: &mut Context<Self>) -> Self {
+        let system_mask = proc::system_mask();
+        let config = Config::load();
+        let autostart = config::autostart_enabled();
+
+        // Tray menu events arrive on the UI thread's message loop; forward
+        // them into the app through a channel.
+        let (tx, rx) = async_channel::unbounded::<TrayCmd>();
+        // A second launch of the exe signals us to show the window.
+        let show_tx = tx.clone();
+        std::thread::spawn(move || {
+            while show_signal.wait() {
+                if show_tx.send_blocking(TrayCmd::Show).is_err() {
+                    break;
+                }
+            }
+        });
+        let tray = match Tray::new(config.rules_enabled, autostart, tx) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("tray icon unavailable: {e}");
+                None
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            while let Ok(cmd) = rx.recv().await {
+                if this.update(cx, |this, cx| this.on_tray(cmd, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut this = Self {
+            focus: cx.focus_handle(),
+            procs: Vec::new(),
+            visible: Vec::new(),
+            filter: String::new(),
+            marked: None,
+            system_mask,
+            selected: None,
+            edit_mask: system_mask,
+            edit_priority: None,
+            config,
+            enforced: HashMap::new(),
+            autostart,
+            status: None,
+            hwnd: None,
+            window: None,
+            placed: false,
+            tray,
+            menu_open: false,
+            about: None,
+            about_expanded: None,
+        };
+        this.ingest(proc::list_processes(), cx);
+
+        // Poll the process table off the UI thread.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(REFRESH).await;
+                let procs = cx
+                    .background_executor()
+                    .spawn(async { proc::list_processes() })
+                    .await;
+                if this.update(cx, |this, cx| this.ingest(procs, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        this
+    }
+
+    /// Take a fresh process snapshot: enforce rules on new PIDs, refilter.
+    fn ingest(&mut self, procs: Vec<ProcInfo>, cx: &mut Context<Self>) {
+        let live: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+        self.enforced.retain(|pid, _| live.contains(pid));
+
+        let mut procs = procs;
+        if self.config.rules_enabled {
+            for p in procs.iter_mut() {
+                if self.enforced.contains_key(&p.pid) {
+                    continue;
+                }
+                let Some(rule) = self.config.rule_for(&p.name) else { continue };
+                let mask = rule.affinity.map(|m| m as usize & self.system_mask);
+                let original = Original { exe: p.name.clone(), affinity: p.affinity, priority: p.priority };
+                // Recorded even on failure so a protected process isn't retried forever.
+                let applied = proc::apply(p.pid, mask, rule.priority).is_ok();
+                if applied {
+                    p.affinity = mask.or(p.affinity);
+                    p.priority = rule.priority.or(p.priority);
+                }
+                self.enforced.insert(p.pid, applied.then_some(original));
+            }
+        }
+
+        self.procs = procs;
+        if let Some((pid, _)) = &self.selected {
+            if !live.contains(pid) {
+                self.selected = None;
+            }
+        }
+        self.refilter();
+        self.sync_tray();
+        // No need to repaint a window that's hidden in the tray.
+        if self.hwnd.is_none_or(|h| h.is_visible()) {
+            cx.notify();
+        }
+    }
+
+    fn set_rules_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.rules_enabled = enabled;
+        if enabled {
+            self.enforced.clear();
+            let procs = std::mem::take(&mut self.procs);
+            self.ingest(procs, cx);
+            self.set_status("Saved rules are on", false);
+        } else {
+            let mut restored = 0;
+            for (pid, original) in self.enforced.drain() {
+                let Some(o) = original else { continue };
+                if proc::apply(pid, o.affinity, o.priority).is_ok() {
+                    restored += 1;
+                    if let Some(p) = self.procs.iter_mut().find(|p| p.pid == pid) {
+                        p.affinity = o.affinity;
+                        p.priority = o.priority;
+                    }
+                }
+            }
+            self.set_status(format!("Saved rules are off ({restored} process(es) restored)"), false);
+        }
+        if let Err(e) = self.config.save() {
+            self.set_status(format!("Couldn't save setting: {e}"), true);
+        }
+        self.sync_tray();
+        cx.notify();
+    }
+
+    /// Push current state into the tray menu.
+    fn sync_tray(&mut self) {
+        let Some(tray) = self.tray.as_mut() else { return };
+        tray.set_checks(self.config.rules_enabled, self.autostart);
+        let lines = self
+            .config
+            .rules
+            .iter()
+            .map(|r| {
+                let running = self.procs.iter().filter(|p| p.name.eq_ignore_ascii_case(&r.exe)).count();
+                let mut parts = vec![r.exe.clone()];
+                if let Some(m) = r.affinity {
+                    parts.push(format!("cores {}", format_mask(m as usize, self.system_mask)));
+                }
+                if let Some(p) = r.priority {
+                    parts.push(p.label().to_string());
+                }
+                if running > 0 {
+                    parts.push(format!("{running} running"));
+                }
+                RuleLine { exe: r.exe.clone(), label: parts.join("  ·  ") }
+            })
+            .collect();
+        tray.set_rules(lines);
+    }
+
+    fn show_window(&mut self, cx: &mut Context<Self>) {
+        // A window opened hidden (startup) gets its size and position from
+        // GPUI on first activation, which also shows it. After that, a window
+        // hidden by the close button has to be un-hidden first.
+        if self.placed {
+            if let Some(h) = self.hwnd {
+                h.unhide();
+            }
+        }
+        self.placed = true;
+        if let Some(handle) = self.window {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            });
+        }
+        cx.notify();
+    }
+
+    fn on_tray(&mut self, cmd: TrayCmd, cx: &mut Context<Self>) {
+        match cmd {
+            TrayCmd::Show => self.show_window(cx),
+            TrayCmd::ToggleRules => self.set_rules_enabled(!self.config.rules_enabled, cx),
+            TrayCmd::ToggleAutostart => self.toggle_autostart(cx),
+            TrayCmd::ShowRule(exe) => {
+                self.filter = exe;
+                self.marked = None;
+                self.refilter();
+                if let Some(&ix) = self.visible.first() {
+                    self.select(ix, cx);
+                }
+                self.show_window(cx);
+            }
+            TrayCmd::Quit => self.quit(cx),
+        }
+    }
+
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        // Drop the tray icon first so it doesn't linger in the tray.
+        self.tray = None;
+        cx.quit();
+    }
+
+    fn open_about(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        self.about = Some(AboutTab::Info);
+        cx.notify();
+    }
+
+    fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        if let Some(h) = self.hwnd {
+            h.hide();
+        }
+        cx.notify();
+    }
+
+    fn refilter(&mut self) {
+        let needle = self.filter.to_lowercase();
+        self.visible = self
+            .procs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                needle.is_empty()
+                    || p.name.to_lowercase().contains(&needle)
+                    || p.pid.to_string().starts_with(&needle)
+            })
+            .map(|(i, _)| i)
+            .collect();
+    }
+
+    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(p) = self.procs.get(ix) else { return };
+        self.selected = Some((p.pid, p.name.clone()));
+        let rule = self.config.rule_for(&p.name);
+        self.edit_mask = p
+            .affinity
+            .or(rule.and_then(|r| r.affinity.map(|m| m as usize)))
+            .unwrap_or(self.system_mask);
+        self.edit_priority = p.priority.or(rule.and_then(|r| r.priority));
+        self.status = None;
+        cx.notify();
+    }
+
+    fn set_status(&mut self, text: impl Into<SharedString>, error: bool) {
+        self.status = Some(Status { text: text.into(), error });
+    }
+
+    fn apply_selected(&mut self, remember: bool, cx: &mut Context<Self>) {
+        let Some((pid, name)) = self.selected.clone() else { return };
+        if self.edit_mask == 0 {
+            self.set_status("Pick at least one CPU core", true);
+            cx.notify();
+            return;
+        }
+        let original = self
+            .procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| Original { exe: p.name.clone(), affinity: p.affinity, priority: p.priority });
+        let result = proc::apply(pid, Some(self.edit_mask), self.edit_priority);
+        // A manual change takes the process out of rule management...
+        let earlier = self.enforced.remove(&pid).flatten();
+        match &result {
+            Ok(()) => {
+                if let Some(p) = self.procs.iter_mut().find(|p| p.pid == pid) {
+                    p.affinity = Some(self.edit_mask);
+                    p.priority = self.edit_priority.or(p.priority);
+                }
+                self.set_status(format!("Applied to {name} ({pid})"), false);
+            }
+            Err(e) => self.set_status(format!("{name}: {e}"), true),
+        }
+
+        if remember {
+            self.config.upsert(Rule {
+                exe: name.clone(),
+                affinity: Some(self.edit_mask as u64),
+                priority: self.edit_priority,
+            });
+            // ...unless it's being remembered: then turning rules off should
+            // restore what it was before any rule touched it.
+            self.enforced.insert(pid, earlier.or(original));
+            match self.config.save() {
+                Ok(()) if result.is_ok() => {
+                    self.set_status(format!("Applied and saved rule for {name}"), false)
+                }
+                Ok(()) => {}
+                Err(e) => self.set_status(format!("Couldn't save rule: {e}"), true),
+            }
+            self.sync_tray();
+        }
+        cx.notify();
+    }
+
+    fn remove_rule(&mut self, exe: String, cx: &mut Context<Self>) {
+        self.config.rules.retain(|r| r.exe != exe);
+        // Processes keep their current settings; just stop tracking them.
+        self.enforced
+            .retain(|_, o| o.as_ref().is_none_or(|o| !o.exe.eq_ignore_ascii_case(&exe)));
+        if let Err(e) = self.config.save() {
+            self.set_status(format!("Couldn't save: {e}"), true);
+        } else {
+            self.set_status(format!("Removed rule for {exe}"), false);
+        }
+        self.sync_tray();
+        cx.notify();
+    }
+
+    fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        let want = !self.autostart;
+        match config::set_autostart(want) {
+            Ok(()) => {
+                self.autostart = want;
+                self.set_status(
+                    if want { "Will start in the tray with Windows" } else { "Removed from startup" },
+                    false,
+                );
+            }
+            Err(e) => self.set_status(format!("Startup setting failed: {e}"), true),
+        }
+        self.sync_tray();
+        cx.notify();
+    }
+
+    /// Editing keys only. Typed characters (keyboard, IME, on-screen keyboard,
+    /// injected Unicode) arrive through `EntityInputHandler` below.
+    fn on_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let m = &ks.modifiers;
+        if self.marked.is_some() {
+            return; // the IME owns these keys while composing
+        }
+        // Esc closes the topmost overlay first.
+        if ks.key == "escape" && (self.about.is_some() || self.menu_open) {
+            if self.about.is_some() {
+                self.about = None;
+            } else {
+                self.menu_open = false;
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.about.is_some() {
+            return; // don't edit the filter behind the About panel
+        }
+        match ks.key.as_str() {
+            "backspace" if m.control => self.filter.clear(),
+            "backspace" => {
+                self.filter.pop();
+            }
+            "escape" => self.filter.clear(),
+            "v" if m.control => {
+                let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+                    return;
+                };
+                let line = text.lines().next().unwrap_or("").trim();
+                self.filter.push_str(line);
+            }
+            "enter" => {
+                if self.visible.len() == 1 {
+                    self.select(self.visible[0], cx);
+                }
+                return;
+            }
+            _ => return,
+        }
+        self.refilter();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn set_filter_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        if self.about.is_some() {
+            return;
+        }
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        self.filter.replace_range(range, &text);
+        self.refilter();
+        cx.notify();
+    }
+
+    fn utf16_to_byte(&self, utf16: usize) -> usize {
+        let mut units = 0;
+        for (byte, ch) in self.filter.char_indices() {
+            if units >= utf16 {
+                return byte;
+            }
+            units += ch.len_utf16();
+        }
+        self.filter.len()
+    }
+
+    fn byte_to_utf16(&self, byte: usize) -> usize {
+        self.filter[..byte].encode_utf16().count()
+    }
+
+    fn bytes_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.utf16_to_byte(range.start)..self.utf16_to_byte(range.end)
+    }
+
+    /// Range to replace: the one asked for, else the IME's composition, else
+    /// the caret (always at the end of the filter).
+    fn target_range(&self, range_utf16: Option<Range<usize>>) -> Range<usize> {
+        range_utf16
+            .map(|r| self.bytes_from_utf16(&r))
+            .or(self.marked.clone())
+            .unwrap_or(self.filter.len()..self.filter.len())
+    }
+
+    // ---------- view pieces ----------
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let empty = self.filter.is_empty();
+        // Registers the view as the window's text input target while painting,
+        // so WM_CHAR / IME text lands in `replace_text_in_range`.
+        let focus = self.focus.clone();
+        let entity = cx.entity();
+        let input_target = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx)
+            },
+        )
+        .absolute()
+        .size_full();
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(32.))
+                    .child(input_target)
+                    .px_3()
+                    .rounded_md()
+                    .bg(rgb(SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .child(div().text_color(rgb(MUTED)).child("⌕"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(if empty { rgb(MUTED) } else { rgb(TEXT) })
+                            .child(if empty {
+                                "Type to filter by name or PID…".to_string()
+                            } else {
+                                format!("{}▏", self.filter)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("{} / {}", self.visible.len(), self.procs.len())),
+                    ),
+            )
+            .child(checkbox(
+                "autostart",
+                "Start with Windows",
+                self.autostart,
+                cx.listener(|this, _, _, cx| this.toggle_autostart(cx)),
+            ))
+            .child(
+                // Hamburger menu button.
+                div()
+                    .id("menu-button")
+                    .size(px(32.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(self.menu_open, |d| d.bg(rgb(HOVER)))
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_open = !this.menu_open;
+                        cx.notify();
+                    }))
+                    .children((0..3).map(|_| div().w(px(14.)).h(px(2.)).rounded_sm().bg(rgb(TEXT)))),
+            )
+    }
+
+    fn render_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let item = |id: &'static str, label: &'static str, hint: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_6()
+                .px_3()
+                .py(px(7.))
+                .rounded_md()
+                .text_sm()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(HOVER)))
+                .child(label)
+                .child(div().text_xs().text_color(rgb(MUTED)).child(hint))
+        };
+        div()
+            .absolute()
+            .top(px(50.))
+            .right(px(12.))
+            .w(px(220.))
+            .p_1()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .shadow_lg()
+            .occlude()
+            .child(
+                item("menu-about", "About Affinity", "")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_about(cx))),
+            )
+            .child(
+                item("menu-hide", "Hide to tray", "")
+                    .on_click(cx.listener(|this, _, _, cx| this.hide_to_tray(cx))),
+            )
+            .child(div().my_1().h(px(1.)).bg(rgb(BORDER)))
+            .child(
+                item("menu-quit", "Quit", "Stops rules")
+                    .on_click(cx.listener(|this, _, _, cx| this.quit(cx))),
+            )
+    }
+
+    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = div()
+            .flex()
+            .px_4()
+            .py_2()
+            .text_xs()
+            .text_color(rgb(MUTED))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(div().flex_1().child("PROCESS"))
+            .child(div().w(px(64.)).child("PID"))
+            .child(div().w(px(104.)).child("PRIORITY"))
+            .child(div().w(px(96.)).child("CORES"));
+
+        let list = uniform_list(
+            "procs",
+            self.visible.len(),
+            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                let selected_pid = this.selected.as_ref().map(|s| s.0);
+                range
+                    .filter_map(|row| {
+                        let ix = *this.visible.get(row)?;
+                        let p = &this.procs[ix];
+                        let is_sel = selected_pid == Some(p.pid);
+                        let has_rule = this.config.rule_for(&p.name).is_some();
+                        let dim = p.priority.is_none();
+                        Some(
+                            div()
+                                .id(("proc", p.pid))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .h(px(30.))
+                                .px_4()
+                                .text_sm()
+                                .cursor_pointer()
+                                .text_color(if dim { rgb(MUTED) } else { rgb(TEXT) })
+                                .when(is_sel, |d| d.bg(rgb(SELECTED)))
+                                .when(!is_sel, |d| d.hover(|s| s.bg(rgb(HOVER))))
+                                .on_click(cx.listener(move |this, _, _, cx| this.select(ix, cx)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .overflow_hidden()
+                                        .child(div().truncate().child(p.name.clone()))
+                                        .when(has_rule, |d| {
+                                            d.child(
+                                                div()
+                                                    .text_xs()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .bg(rgb(0x24406e))
+                                                    .text_color(rgb(0xa9c8ff))
+                                                    .child("rule"),
+                                            )
+                                        }),
+                                )
+                                .child(div().w(px(64.)).text_color(rgb(MUTED)).child(p.pid.to_string()))
+                                .child(
+                                    div()
+                                        .w(px(104.))
+                                        .child(p.priority.map(Priority::label).unwrap_or("—")),
+                                )
+                                .child(
+                                    div().w(px(96.)).truncate().child(
+                                        p.affinity
+                                            .map(|m| format_mask(m, this.system_mask))
+                                            .unwrap_or_else(|| "—".into()),
+                                    ),
+                                ),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .flex_1();
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_w(px(0.))
+            .child(header)
+            .child(list)
+    }
+
+    fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = div()
+            .id("detail")
+            .w(px(340.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .p_4()
+            .bg(rgb(PANEL))
+            .border_l_1()
+            .border_color(rgb(BORDER))
+            .overflow_y_scroll();
+
+        let panel = match &self.selected {
+            None => panel.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("Select a process to change its CPU cores and priority."),
+            ),
+            Some((pid, name)) => {
+                let cores = (0..usize::BITS as usize)
+                    .filter(|i| self.system_mask & (1 << i) != 0)
+                    .map(|i| {
+                        let on = self.edit_mask & (1 << i) != 0;
+                        div()
+                            .id(("core", i))
+                            .w(px(38.))
+                            .h(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .text_xs()
+                            .cursor_pointer()
+                            .border_1()
+                            .when(on, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)).text_color(rgb(0xffffff)))
+                            .when(!on, |d| {
+                                d.bg(rgb(SURFACE))
+                                    .border_color(rgb(BORDER))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|s| s.bg(rgb(HOVER)))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.edit_mask ^= 1 << i;
+                                cx.notify();
+                            }))
+                            .child(i.to_string())
+                    });
+
+                let n = self.system_mask.count_ones() as usize;
+                let half_lo: usize = (0..n / 2).fold(0, |m, i| m | 1 << i) & self.system_mask;
+                let half_hi = self.system_mask & !half_lo;
+                let even: usize = (0..n).step_by(2).fold(0, |m, i| m | 1 << i) & self.system_mask;
+
+                let presets = div()
+                    .flex()
+                    .gap_1()
+                    .child(chip("p-all", "All", self.edit_mask == self.system_mask, cx.listener(|this, _, _, cx| {
+                        this.edit_mask = this.system_mask;
+                        cx.notify();
+                    })))
+                    .child(chip("p-lo", "First half", self.edit_mask == half_lo, cx.listener(move |this, _, _, cx| {
+                        this.edit_mask = half_lo;
+                        cx.notify();
+                    })))
+                    .child(chip("p-hi", "Second half", self.edit_mask == half_hi, cx.listener(move |this, _, _, cx| {
+                        this.edit_mask = half_hi;
+                        cx.notify();
+                    })))
+                    .child(chip("p-even", "Even", self.edit_mask == even, cx.listener(move |this, _, _, cx| {
+                        this.edit_mask = even;
+                        cx.notify();
+                    })));
+
+                let priorities = div().flex().flex_wrap().gap_1().children(Priority::ALL.map(|p| {
+                    chip(
+                        SharedString::from(format!("prio-{}", p.label())),
+                        p.label(),
+                        self.edit_priority == Some(p),
+                        cx.listener(move |this, _, _, cx| {
+                            this.edit_priority = Some(p);
+                            cx.notify();
+                        }),
+                    )
+                }));
+
+                panel
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_lg().text_color(rgb(TEXT)).truncate().child(name.clone()))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(format!("PID {pid}"))),
+                    )
+                    .child(section(
+                        format!("CPU affinity · {} of {}", self.edit_mask.count_ones(), n),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().flex().flex_wrap().gap_1().children(cores))
+                            .child(presets),
+                    ))
+                    .child(section("Priority".to_string(), priorities))
+                    .when(self.edit_priority == Some(Priority::Realtime), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xe0b25c))
+                                .child("Realtime needs admin rights; otherwise Windows uses High. It can starve the system."),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(button("apply", "Apply", true, cx.listener(|this, _, _, cx| {
+                                this.apply_selected(false, cx)
+                            })))
+                            .child(button("remember", "Apply & remember", false, cx.listener(|this, _, _, cx| {
+                                this.apply_selected(true, cx)
+                            }))),
+                    )
+            }
+        };
+
+        let panel = match &self.status {
+            Some(s) => panel.child(
+                div()
+                    .text_xs()
+                    .text_color(if s.error { rgb(ERROR) } else { rgb(OK) })
+                    .child(s.text.clone()),
+            ),
+            None => panel,
+        };
+
+        panel.child(self.render_rules(cx))
+    }
+
+    fn render_rules(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = if self.config.rules.is_empty() {
+            div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child("“Apply & remember” saves a rule. Rules are re-applied whenever that program starts.")
+        } else {
+            div().flex().flex_col().gap_1().children(self.config.rules.iter().map(|r| {
+                let exe = r.exe.clone();
+                let summary = [
+                    r.affinity.map(|m| format!("Cores {}", format_mask(m as usize, self.system_mask))),
+                    r.priority.map(|p| p.label().to_string()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(SURFACE))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().text_color(rgb(TEXT)).truncate().child(r.exe.clone()))
+                            .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(summary)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("rm-{}", r.exe)))
+                            .px_2()
+                            .rounded_sm()
+                            .text_color(rgb(MUTED))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(ERROR)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove_rule(exe.clone(), cx)))
+                            .child("✕"),
+                    )
+            }))
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!("SAVED RULES ({})", self.config.rules.len())),
+            )
+            .child(checkbox(
+                "rules-enabled",
+                "Apply rules",
+                self.config.rules_enabled,
+                cx.listener(|this, _, _, cx| this.set_rules_enabled(!this.config.rules_enabled, cx)),
+            ));
+        div().flex().flex_col().gap_2().child(header).child(body)
+    }
+}
+
+impl EntityInputHandler for AffinityApp {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let bytes = self.bytes_from_utf16(&range);
+        *adjusted_range = Some(self.byte_to_utf16(bytes.start)..self.byte_to_utf16(bytes.end));
+        Some(self.filter[bytes].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = self.byte_to_utf16(self.filter.len());
+        Some(UTF16Selection { range: end..end, reversed: false })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked
+            .as_ref()
+            .map(|r| self.byte_to_utf16(r.start)..self.byte_to_utf16(r.end))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        self.marked = None;
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = self.target_range(range);
+        self.marked = None;
+        self.set_filter_range(range, text, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        new_text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = self.target_range(range);
+        let start = range.start;
+        self.set_filter_range(range, new_text, cx);
+        let end = start + new_text.chars().filter(|c| !c.is_control()).map(char::len_utf8).sum::<usize>();
+        self.marked = (end > start).then_some(start..end);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // Good enough to place the IME candidate window under the search box.
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.byte_to_utf16(self.filter.len()))
+    }
+}
+
+impl Render for AffinityApp {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .font_family("Segoe UI")
+            .relative()
+            .child(self.render_toolbar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .min_h(px(0.))
+                    .child(self.render_list(cx))
+                    .child(self.render_detail(cx)),
+            )
+            .when(self.menu_open, |root| {
+                root.child(
+                    // Invisible backdrop: any click outside the menu closes it
+                    // (including on the hamburger button, so it toggles).
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.menu_open = false;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(self.render_menu(cx))
+            })
+            .when_some(self.about, |root, tab| root.child(self.render_about(tab, cx)))
+    }
+}
+
+// ---------- small widgets ----------
+
+fn section(title: String, body: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().text_xs().text_color(rgb(MUTED)).child(title.to_uppercase()))
+        .child(body)
+}
+
+fn chip(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .text_xs()
+        .cursor_pointer()
+        .border_1()
+        .when(active, |d| d.bg(rgb(SELECTED)).border_color(rgb(ACCENT)).text_color(rgb(TEXT)))
+        .when(!active, |d| {
+            d.bg(rgb(SURFACE))
+                .border_color(rgb(BORDER))
+                .text_color(rgb(MUTED))
+                .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
+        })
+        .on_click(on_click)
+        .child(label)
+}
+
+fn button(
+    id: &'static str,
+    label: &'static str,
+    primary: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (bg, hover): (Hsla, Hsla) = if primary {
+        (rgb(ACCENT).into(), rgb(0x6aa2ff).into())
+    } else {
+        (rgb(SURFACE).into(), rgb(HOVER).into())
+    };
+    div()
+        .id(id)
+        .px_4()
+        .py_2()
+        .rounded_md()
+        .text_sm()
+        .cursor_pointer()
+        .bg(bg)
+        .when(!primary, |d| d.border_1().border_color(rgb(BORDER)))
+        .text_color(rgb(0xffffff))
+        .hover(move |s| s.bg(hover))
+        .on_click(on_click)
+        .child(label)
+}
+
+fn checkbox(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_sm()
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(
+            div()
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .border_1()
+                .text_xs()
+                .when(checked, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)).child("✓"))
+                .when(!checked, |d| d.border_color(rgb(MUTED))),
+        )
+        .child(label)
+}
+
+fn main() {
+    // A second launch just asks the running instance to show its window.
+    let win::Instance::First(show_signal) = win::claim_single_instance() else {
+        return;
+    };
+    // Launched at login: start hidden in the tray.
+    let start_hidden = std::env::args().any(|a| a == config::MINIMIZED_ARG);
+
+    gpui_platform::application().run(move |cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(980.), px(640.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(win::WINDOW_TITLE.into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(px(760.), px(460.))),
+                app_id: Some("AffinityTool".into()),
+                show: !start_hidden,
+                focus: !start_hidden,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let hwnd = Hwnd::of(window);
+                // The close button hides to the tray; "Quit" in the tray exits.
+                window.on_window_should_close(cx, move |_, _| {
+                    if let Some(h) = hwnd {
+                        h.hide();
+                        return false;
+                    }
+                    true
+                });
+                let handle = window.window_handle();
+                cx.new(|cx| {
+                    let mut app = AffinityApp::new(show_signal, cx);
+                    app.hwnd = hwnd;
+                    app.window = Some(handle);
+                    app.placed = !start_hidden;
+                    window.focus(&app.focus, cx);
+                    app
+                })
+            },
+        )
+        .detach_and_log_err(cx);
+        if !start_hidden {
+            cx.activate(true);
+        }
+    });
+}

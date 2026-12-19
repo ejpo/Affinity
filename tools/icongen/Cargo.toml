@@ -1,0 +1,15 @@
+[package]
+name = "icongen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone helper: renders assets/icon.svg into assets/icon.ico (+ a PNG
+# preview). Run from the repo root:
+#   cargo run --manifest-path tools/icongen/Cargo.toml -- assets/icon.svg assets/icon.ico
+
+[dependencies]
+resvg = "0.45"
+ico = "0.4"
+
+[workspace]

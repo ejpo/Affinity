@@ -1,0 +1,121 @@
+<p align="center">
+  <img src="assets/icon.png" width="96" alt="Affinity icon">
+</p>
+
+<h1 align="center">Affinity</h1>
+
+<p align="center">
+  A small Windows utility for pinning processes to CPU cores and setting their priority,<br>
+  with saved rules that are re-applied automatically. Written in Rust, UI drawn with
+  <a href="https://github.com/zed-industries/gpui">GPUI</a>.
+</p>
+
+---
+
+## Features
+
+### Process control
+- **Live process list** of every running process with its PID, priority class and CPU affinity, refreshed every 2 seconds. Processes you don't have rights to open (system and protected processes) are shown greyed out.
+- **Type to filter** by name or PID. Typing anywhere in the window filters the list, including Unicode, IME input and paste (Ctrl+V). Backspace deletes a character, Ctrl+Backspace or Esc clears the filter, and Enter selects the only match.
+- **CPU affinity editor** with one toggle per logical processor, plus presets: *All*, *First half*, *Second half* and *Even*.
+- **Priority classes:** Idle, Below normal, Normal, Above normal, High and Realtime. Realtime needs administrator rights; without them Windows silently uses High.
+
+### Saved rules
+- **Apply & remember** saves a rule keyed on the executable name (e.g. `game.exe`).
+- Rules are applied automatically to every matching process, including ones started later. Affinity checks for new processes every 2 seconds.
+- **Apply rules** is a master on/off switch. Turning it off **restores the original affinity and priority** of every process a rule changed, and turning it back on re-applies the rules.
+- Rules are stored in `%APPDATA%\AffinityTool\config.json`.
+
+### Tray and startup
+- **Closing the window hides it to the system tray.** The app keeps enforcing rules in the background.
+- Left-click the tray icon to open the window. Right-click it for a menu:
+  - **Open Affinity**
+  - **Apply saved rules:** the on/off switch
+  - **Saved rules:** every rule with its cores, priority and how many matching processes are running. Click one to open the window filtered to that program.
+  - **Start with Windows**
+  - **Quit**
+- **Start with Windows** adds an entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. It needs no admin rights. Launched that way, Affinity starts hidden in the tray.
+- **Single instance:** launching the exe again brings up the copy that's already running instead of starting a second one.
+
+### Window
+- **☰ menu** with *About Affinity*, *Hide to tray* and *Quit*.
+- **About panel** showing the version, author, license, the Rust compiler and target it was built with, the GPUI version, and the full license texts of all 269 third-party crates compiled into the app.
+
+## Memory and CPU footprint
+
+Measured on the release build (Windows 11, Ryzen 7 7800X3D, 16 logical cores, about 340 running processes), idle for 20 seconds in each state:
+
+| State | Working set | Private memory | CPU |
+|---|---|---|---|
+| Window open | ~79 MB | ~93 MB | ~1.3% of one core |
+| Hidden in tray | ~78 MB | ~92 MB | ~0.6% of one core |
+
+- **Executable size:** 8.8 MB, a single self-contained `.exe` with no runtime or installer.
+- **Where the memory goes:** most of it is GPUI's GPU renderer (Direct3D 11 and DirectComposition surfaces) and its text system. The process logic itself is small: a process snapshot is a few hundred short entries.
+- **Where the CPU goes:** the 2-second process poll (one Toolhelp snapshot plus a priority and affinity query per process) runs on a background thread. When the window is hidden it doesn't repaint.
+- **Variation:** your numbers will differ with GPU driver, display scaling and process count. For comparison, an Electron app typically starts at 150–300 MB.
+
+## Requirements
+
+- Windows 10 or 11, x64.
+- A GPU with Direct3D 11 support (any GPU from the last decade).
+- Administrator rights only if you want to change system processes or use Realtime priority.
+
+## Building
+
+Install Rust (MSVC toolchain) and the Visual Studio C++ build tools with a Windows SDK, then:
+
+```powershell
+cargo build --release
+```
+
+The exe is written to `target\release\affinity_tool.exe`. Release builds have no console window.
+
+Run the tests with:
+
+```powershell
+cargo test
+```
+
+### Regenerating assets
+
+- **Icon:** edit `assets/icon.svg`, then render the multi-size `.ico` and PNG with the bundled generator:
+
+  ```powershell
+  cargo run --release --manifest-path tools/icongen/Cargo.toml -- assets/icon.svg assets/icon.ico
+  ```
+
+- **Third-party licenses:** after adding or updating dependencies, regenerate the list shown in the About panel. This needs [`cargo-about`](https://github.com/EmbarkStudios/cargo-about), installed with `cargo install cargo-about --features cli`.
+
+  ```powershell
+  cargo about generate about.hbs -o assets/THIRD_PARTY_LICENSES.txt
+  ```
+
+  `about.toml` lists the licenses accepted for dependencies. Currently they're all permissive: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar.
+
+## Project layout
+
+| Path | What it is |
+|---|---|
+| `src/main.rs` | App state, rule enforcement, the main window UI, text input, ☰ menu |
+| `src/proc.rs` | Win32 process layer: enumerate processes, read and set affinity and priority |
+| `src/config.rs` | Saved rules (`config.json`) and the Start with Windows registry entry |
+| `src/tray.rs` | Tray icon and its context menu |
+| `src/win.rs` | Hide and show the window, and the single-instance guard |
+| `src/about.rs` | About panel and the third-party license parser |
+| `build.rs` | Embeds the icon and records the rustc and GPUI versions for the About panel |
+| `assets/` | Icon sources, resource script, generated third-party licenses |
+| `tools/icongen/` | Standalone SVG-to-ICO renderer, not part of the app |
+
+## Limitations
+
+- Supports up to 64 logical processors (one processor group).
+- Closing the window doesn't quit the app; use *Quit* from the ☰ menu or the tray.
+- Changing protected, system or other users' processes needs Affinity to run as administrator. Otherwise the error ("Access is denied") is shown in the panel.
+- Turning rules off restores processes to the settings they had before a rule touched them, but only for processes still running since Affinity applied the rule.
+
+## License
+
+Affinity is released under the [MIT License](LICENSE). Copyright © 2026 Ethan O'Donnell.
+
+It's built with [GPUI](https://github.com/zed-industries/gpui) by Zed Industries (Apache-2.0) and 268 other open-source crates. Their licenses are listed in the app under ☰ → *About Affinity* → *Third-party licenses*, and in [`assets/THIRD_PARTY_LICENSES.txt`](assets/THIRD_PARTY_LICENSES.txt).

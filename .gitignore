@@ -1,0 +1,24 @@
+# Build output (app and the standalone icon generator)
+/target/
+/tools/icongen/target/
+
+# Cargo.lock is committed: this is an application, and the About panel's
+# GPUI version and third-party license list are generated from it.
+
+# Rust tooling leftovers
+**/*.rs.bk
+*.pdb
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*~
+
+# Windows
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Claude Code local settings
+.claude/settings.local.json
