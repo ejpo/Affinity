@@ -85,6 +85,37 @@ jobs:
             echo "::notice title=No build::Only documentation or repository metadata changed, so Build and test was skipped (it counts as passed)."
           fi
 
+  # Fails fast when the committed third-party license list doesn't match
+  # the dependencies. It runs on Linux next to the Windows build, so a
+  # stale list shows up in about a minute instead of after the build.
+  # about.toml pins the target to x86_64-pc-windows-msvc, so the list is
+  # the same as one generated on Windows. The build job checks again, so
+  # the required "Build and test" check fails too.
+  licenses:
+    name: Third-party licenses
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.build == 'true') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Same version as used locally, so the output matches byte for byte.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+
+      - name: Check the committed list
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo about generate about.hbs -o "$RUNNER_TEMP/licenses.txt"
+          if ! diff -q <(tr -d '\r' < assets/THIRD_PARTY_LICENSES.txt) <(tr -d '\r' < "$RUNNER_TEMP/licenses.txt") > /dev/null; then
+            diff <(tr -d '\r' < assets/THIRD_PARTY_LICENSES.txt) <(tr -d '\r' < "$RUNNER_TEMP/licenses.txt") | grep '^[<>] @@CRATES' | head -20 || true
+            echo "::error title=Third-party licenses out of date::assets/THIRD_PARTY_LICENSES.txt doesn't match the dependencies. Run: cargo about generate about.hbs -o assets/THIRD_PARTY_LICENSES.txt and commit the result."
+            exit 1
+          fi
+          echo "The committed list is up to date."
+
   build:
     name: Build and test
     needs: changes
@@ -122,9 +153,9 @@ jobs:
         with:
           tool: cargo-about@0.9.3
 
-      # The About panel embeds this list, so every build regenerates it:
-      # a dependency update (Dependabot) can't ship a stale one. A stale
-      # committed copy only warns; the build uses the fresh one.
+      # The About panel embeds this list, so a stale committed copy fails
+      # the build (the Third-party licenses job reports it sooner). The
+      # build still uses the freshly generated copy.
       - name: Third-party licenses
         run: |
           cargo fetch --locked
@@ -134,7 +165,8 @@ jobs:
           $new = (Get-Content assets/THIRD_PARTY_LICENSES.new -Raw) -replace "`r`n", "`n"
           Move-Item -Force assets/THIRD_PARTY_LICENSES.new assets/THIRD_PARTY_LICENSES.txt
           if ($old -ne $new) {
-            "::warning title=Third-party licenses out of date::The committed assets/THIRD_PARTY_LICENSES.txt doesn't match the dependencies. This build uses a fresh copy. To update the committed one, run: cargo about generate about.hbs -o assets/THIRD_PARTY_LICENSES.txt"
+            "::error title=Third-party licenses out of date::assets/THIRD_PARTY_LICENSES.txt doesn't match the dependencies. Run: cargo about generate about.hbs -o assets/THIRD_PARTY_LICENSES.txt and commit the result."
+            exit 1
           }
 
       - name: Build (release)
