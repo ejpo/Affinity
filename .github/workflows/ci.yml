@@ -164,10 +164,12 @@ jobs:
           $old = (Get-Content assets/THIRD_PARTY_LICENSES.txt -Raw) -replace "`r`n", "`n"
           $new = (Get-Content assets/THIRD_PARTY_LICENSES.new -Raw) -replace "`r`n", "`n"
           Move-Item -Force assets/THIRD_PARTY_LICENSES.new assets/THIRD_PARTY_LICENSES.txt
-          if ($old -ne $new) {
-            "Lengths: committed $($old.Length), generated $($new.Length). First differences:"
-            Compare-Object ($old -split "`n") ($new -split "`n") | Select-Object -First 12 |
-              ForEach-Object { "$($_.SideIndicator) $($_.InputObject.Substring(0, [Math]::Min(160, $_.InputObject.Length)))" }
+          if (-not [string]::Equals($old, $new, [StringComparison]::Ordinal)) {
+            $i = 0; while ($i -lt [Math]::Min($old.Length, $new.Length) -and $old[$i] -eq $new[$i]) { $i++ }
+            $line = ($old.Substring(0, $i) -split "`n").Count
+            "Lengths: committed $($old.Length), generated $($new.Length). First difference at line ${line}:"
+            $o = ($old -split "`n"); $n = ($new -split "`n")
+            foreach ($k in [Math]::Max(0, $line - 3)..($line + 2)) { "  committed: $($o[$k])"; "  generated: $($n[$k])" }
             "::error title=Third-party licenses out of date::assets/THIRD_PARTY_LICENSES.txt doesn't match the dependencies. Run: cargo about generate about.hbs -o assets/THIRD_PARTY_LICENSES.txt and commit the result."
             exit 1
           }
