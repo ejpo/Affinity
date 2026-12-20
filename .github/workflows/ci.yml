@@ -165,6 +165,9 @@ jobs:
           $new = (Get-Content assets/THIRD_PARTY_LICENSES.new -Raw) -replace "`r`n", "`n"
           Move-Item -Force assets/THIRD_PARTY_LICENSES.new assets/THIRD_PARTY_LICENSES.txt
           if ($old -ne $new) {
+            "Lengths: committed $($old.Length), generated $($new.Length). First differences:"
+            Compare-Object ($old -split "`n") ($new -split "`n") | Select-Object -First 12 |
+              ForEach-Object { "$($_.SideIndicator) $($_.InputObject.Substring(0, [Math]::Min(160, $_.InputObject.Length)))" }
             "::error title=Third-party licenses out of date::assets/THIRD_PARTY_LICENSES.txt doesn't match the dependencies. Run: cargo about generate about.hbs -o assets/THIRD_PARTY_LICENSES.txt and commit the result."
             exit 1
           }
