@@ -1,0 +1,91 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+Affinity is a Windows-only tray utility (Rust 2024, GPUI 0.3 for the UI, the `windows` crate for Win32) that sets CPU affinity and priority on processes, with saved rules. An optional SYSTEM "helper" extends rules to services. `README.md` has the feature list and a per-file project layout; `todo.md` is the pool of planned work.
+
+## Commands
+
+Cargo isn't on PATH in a fresh shell; add `$env:USERPROFILE\.cargo\bin` first.
+
+Build and test exactly as CI does (warnings are errors, lock file must not change):
+
+```powershell
+$env:RUSTFLAGS = "-D warnings -C target-feature=+crt-static"
+cargo test  --release --locked --workspace --target-dir target\static
+cargo build --release --locked --workspace --target-dir target\static
+```
+
+- `RUSTFLAGS` replaces `.cargo/config.toml`'s flags, so it repeats `+crt-static`. The separate `--target-dir` keeps this build's cache apart from plain `cargo build` runs. Outputs: `target\static\release\affinity_tool.exe` and `affinity-helper.exe`.
+- A single test, with the same `RUSTFLAGS` set (otherwise the cache is rebuilt): `cargo test --release --target-dir target\static -p affinity_tool <name>`. The packages are `affinity_tool` (the app) and `affinity-helper` (lib `affinity_helper` plus the helper binary).
+- Network tests are `#[ignore]`d: `cargo test --release --target-dir target\static -p affinity_tool live_check -- --ignored`. They fetch from GitHub through the pinned TLS (see Updates).
+- The release profile has `panic = "abort"` to keep the exes small. That's why `cargo test` rebuilds every dependency (with unwinding) instead of reusing the build. Keep it.
+- The building of the installer (`installer/affinity.iss`, Inno Setup 6) and the icon regeneration (`tools/icongen`, its own workspace) are in the README.
+- After changing dependencies **or the version**, regenerate the license list the About panel embeds. It names the workspace crates with their version, and CI warns when it's stale:
+
+  ```powershell
+  cargo about generate about.hbs -o assets/THIRD_PARTY_LICENSES.txt
+  ```
+
+## Architecture
+
+### Two processes and a trust boundary
+
+- **The app** (`src/`) always runs **unelevated**. At startup it removes every privilege except `SeIncreaseBasePriorityPrivilege` and `SeChangeNotifyPrivilege` (`win.rs`).
+- **The helper** (`helper/`) is optional. It's installed into `C:\Program Files\AffinityTool\` and runs as SYSTEM from the Task Scheduler task *AffinityTool system helper*.
+  - **Privileges:** it keeps only `SeDebugPrivilege`, switched off, and `SeChangeNotifyPrivilege`. The debug privilege is switched on only around the `OpenProcess` call that needs it (`sec.rs`).
+  - **What it reads:** rules only from `HKLM\SOFTWARE\AffinityTool`, which only administrators can change. It never reads user-writable input.
+- **App → helper:** the app never writes HKLM itself. It runs the helper exe through UAC (`win::run_elevated`) with one of the commands `install`, `uninstall`, `set-rules`, `set-mode`.
+- **Helper → app:** the helper writes the `Status`, `Heartbeat` and `HelperVersion` values back to the same key, and the app reads them with `HelperState::read()`.
+- **Shared code:** the helper's library crate (`helper/src/lib.rs`, `reg.rs`, `task.rs`, `presence.rs`, `log.rs`) is shared by both exes, imported in the app as `sys`. It holds the rule format, the limits (the `DENIED_EXES` denylist, and no Realtime for system rules), the registry layout and the task definition. Change shared contracts there, not in copies.
+- **Helper modes** (registry value `Mode`):
+  - `with-app` (the default): the task has no boot trigger. Its descriptor gives logged-on users read and run rights only, so the app can start it without a prompt.
+  - **Presence marker:** the app holds the named event `Global\AffinityTool.Running` (`presence.rs`). The helper exits `WITH_APP_GRACE_SECS` after the marker disappears.
+  - `always`: the task runs from boot.
+- **Task descriptor:** it uses specific rights (`FRFX`), never generic ones (`GRGX`). Task Scheduler stores the descriptor as given, and generic-only ACEs never match. `task::register` also sets the descriptor explicitly, because "create or update" keeps an existing task's old one.
+- **Security work:** treat any change that widens the helper's privileges or its input surface as a security change. The design came out of a least-privilege review. The owner's requirement is that privileges stay "the absolute minimal possible to get the job done".
+
+### The app
+
+- **State:** one GPUI view in `src/main.rs` holds all of it.
+- **The 2-second loop:** a timer (`REFRESH`) enumerates processes (`proc.rs`), then `ingest` applies saved rules, refreshes the helper's state and drives notifications.
+- **Restoring processes:** the original affinity and priority of each process a rule touched are remembered, so turning rules off restores them.
+- **Tray:** tray-icon events arrive on the Win32 message loop and are forwarded into the view through an `async_channel` as `TrayCmd` (`tray.rs`). `sync_tray()` pushes check states and the rules submenu back.
+- **Single instance:** a second launch signals the first through a named event (`win.rs`, `ShowSignal`) and exits.
+- **Closing the window** hides it to the tray. Only *Quit* exits.
+- **Text input:** the filter uses GPUI's `EntityInputHandler`, so IME and Unicode text arrive through `replace_text_in_range`, not key events.
+- **`build.rs`:** fills `assets/app.rc` (version resource and icon) from `Cargo.toml`'s version. It also records the rustc version, the target and the GPUI version (from `Cargo.lock`) for the About panel.
+
+### Updates (`src/update.rs`)
+
+- **Off by default:** the first start saves `update_check: false` and asks once.
+- **Transport:** WinHTTP with redirects followed by hand, only to `HOSTS`.
+- **Pinning:** each connection's chain must contain a CA key in `PINS` (SHA-256 of the SubjectPublicKeyInfo key bits). If GitHub changes certificate authority, the pins need updating. The ignored live tests show whether they still pass.
+- **Installing:** the downloaded installer is checked against the release's `SHA256SUMS.txt`, then re-hashed with the file locked against writes before it runs elevated.
+
+### Files at runtime
+
+| What | Where |
+|---|---|
+| Config (rules, settings) | `%APPDATA%\AffinityTool\config.json` |
+| App log | `%LOCALAPPDATA%\AffinityTool\app.log` |
+| Helper exe and log | `C:\Program Files\AffinityTool\` |
+| Helper rules and status | `HKLM\SOFTWARE\AffinityTool` |
+| Start with Windows | `HKCU\...\CurrentVersion\Run` |
+
+Paths, registry keys and the task all use **AffinityTool**, never "Affinity": `C:\Program Files\Affinity` belongs to Serif's Affinity Photo.
+
+## Testing by hand
+
+- **Launch from the user's Terminal panel** (`run_in_terminal`), not from Claude's own shell. Programs started from Claude's shell get a private copy of AppData and HKCU, so config, logs and the Run key land where Explorer and Windows never see them.
+- **Read the logs:** `app.log` and `helper.log` record rule results, helper commands, UAC outcomes and privilege use. They're the first thing to read when something doesn't apply.
+- **Anything elevated needs the user** to approve the UAC prompt. That covers installing or updating the helper and saving system rules. To install a freshly built helper: `Start-Process target\static\release\affinity-helper.exe -ArgumentList install -Verb RunAs`.
+
+## Repository workflow
+
+- **GitHub:** `ejpo/Affinity`. The repo uses Git's **SHA-256** object format.
+- **`main` is protected:** changes go through PRs, and the *Build and test* check must pass on a branch that's up to date with `main`.
+- **Releases:** every push to `main` publishes a release tagged `v<version>`, but only if that version doesn't exist yet. Bump `[workspace.package] version` in `Cargo.toml` in the PR, then refresh `Cargo.lock` (`cargo update --workspace --offline`) and the license list. Dependabot PRs never bump it, and releases stay manual.
+- **Docs-only changes skip the build:** CI's *Detect changes* job skips *Build and test* (which then counts as passed) when only files on its skip list changed: `*.md`, `.gitignore`, `dependabot.yml`, `assets/icon.svg`, `tools/`. `LICENSE` and the third-party license list are compiled in, so they always build. A new kind of non-build file has to be added to that list in `ci.yml`.
+- **Commit signing:** commits are SSH-signed through 1Password, set up in this repo's config only. Each commit brings up a 1Password approval prompt for the user.
+- **Pushing:** the user pushes branches. A push that changes `.github/workflows/` over HTTPS needs `gh` to have the `workflow` scope.

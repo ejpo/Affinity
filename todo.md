@@ -103,6 +103,90 @@ Needs Ethan:
 - [ ] **Decide** whether the app needs a more distinct name than
   "Affinity" before wider release (Serif's apps are also called Affinity).
 
+## Features to evaluate
+
+None of these needs a new privilege or a wider access right. The app keeps
+`SeIncreaseBasePriorityPrivilege`. The helper opens processes with the same
+set-information access it uses for affinity and priority, with
+`SeDebugPrivilege` on only for that call. For system rules, each new
+setting is a new field in the admin-only rule format; the helper's limits
+(denylist, no Realtime) should get matching ones.
+
+Deliberately left out: suspending or killing processes, and per-thread
+settings. They need access rights the helper doesn't have, and adding them
+would widen the SYSTEM helper's attack surface.
+
+Picks to start with: Efficiency mode, CPU sets and foreground boost.
+
+### More process controls
+- [ ] **Efficiency mode (EcoQoS).** The power-throttling setting Task
+  Manager calls "Efficiency mode" (`SetProcessInformation`,
+  `ProcessPowerThrottling`): background apps run on efficient cores at low
+  clocks. Most useful on hybrid Intel CPUs.
+- [ ] **Memory priority.** Pages from a low-priority process are dropped
+  first when RAM is short (`SetProcessInformation`,
+  `ProcessMemoryPriority`). Pairs with "Below normal" rules.
+- [ ] **I/O priority** (Very low, Low, Normal). Stops a backup or indexer
+  hogging the disk. Set through `ntdll` (`NtSetInformationProcess`), which
+  is less officially documented. "High" needs
+  `SeIncreaseBasePriorityPrivilege`: the app keeps it, the helper doesn't,
+  so system rules stop at Normal (as with Realtime today).
+- [ ] **Disable priority boost** (`SetProcessPriorityBoost`). Stops Windows
+  temporarily raising thread priorities. Niche, but audio users sometimes
+  want it (maybe relevant to audiodg).
+- [ ] **CPU sets (soft affinity)** (`SetProcessDefaultCpuSets`). Windows
+  prefers the chosen cores instead of being hard-limited to them; often
+  better for games and audio. CPU sets span processor groups, so this
+  would partly lift the 64-core limit.
+
+### Smarter rules (no privileges involved)
+- [ ] **Foreground boost.** Raise a program's priority only while its
+  window is in front; lower it in the background.
+- [ ] **Power-source conditions.** Rules that apply only on battery, or
+  only on mains power.
+- [ ] **Profiles.** Named sets of rules ("Gaming", "Recording") switched
+  from the tray.
+  - **Automatic activation (optional, per profile):** turn a profile on
+    while a chosen process is running, such as "Gaming" while `game.exe`
+    runs, and off again when the last copy exits. Rules the profile
+    changed are restored, like turning rules off today. Several trigger
+    processes per profile; match by exe name or full path.
+  - **Precedence:** profiles are kept in an ordered list, and the user
+    drags them to reorder it, with higher meaning stronger. When two
+    active profiles have rules for the same program, the higher one wins.
+    Under the hood each profile gets a weight from its position; the UI
+    shows only the order.
+  - **To decide:**
+    - whether precedence works per rule (the higher profile wins for the
+      programs it covers, and lower profiles still apply to the rest) or
+      per profile (only the top active profile applies). Per rule seems
+      more useful;
+    - where manual activation from the tray sits relative to automatic
+      activation;
+    - whether profiles can carry system rules. If so, switching one needs
+      the helper and a UAC prompt, unless the helper holds every
+      profile's rules in its admin-only key and switches between them
+      itself.
+    - a short delay before deactivating, so a launcher restarting its
+      game doesn't flip profiles back and forth.
+- [ ] **Child processes.** Optionally apply a rule to a program's child
+  processes too (browsers, game launchers).
+- [ ] **Match by path** for user rules too, not just exe name (system
+  rules already match by full path).
+- [ ] **Drift re-apply for user rules.** The helper already puts system
+  rules back when something changes them; the app could do the same for
+  its own rules.
+- [ ] **Import and export rules** as JSON, for backups or moving to
+  another PC.
+
+### Seeing what to tame
+- [ ] **CPU and memory columns** in the process list, with sorting, to
+  show what deserves a rule.
+- [ ] **Per-core load view,** to check a rule like "audiodg on core 14" is
+  really isolating it.
+- [ ] **Global hotkeys** to show the window or toggle rules from anywhere
+  (`RegisterHotKey`).
+
 ## Done
 
 - **System helper fixes** ([PR #2](https://github.com/ejpo/Affinity/pull/2),
