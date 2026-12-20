@@ -4,6 +4,7 @@ mod about;
 mod config;
 mod load;
 mod proc;
+mod rules;
 mod tray;
 mod update;
 mod win;
@@ -15,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, Div, ElementInputHandler, EntityInputHandler, FocusHandle, Hsla,
-    KeyDownEvent, MouseButton, Pixels, Point, SharedString, Stateful, TitlebarOptions, UTF16Selection, Window,
+    KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, ScrollHandle, SharedString, Stateful, TitlebarOptions,
+    UTF16Selection, UniformListScrollHandle, Window,
     WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, rgba, size, uniform_list,
 };
 
@@ -23,10 +25,13 @@ use affinity_helper as sys;
 use about::AboutTab;
 use config::{Config, Rule};
 use proc::{ApplyError, Priority, ProcInfo, format_mask};
+use rules::{ProcKey, Target};
 use tray::{RuleLine, Tray, TrayCmd};
 use win::Hwnd;
 
 const REFRESH: Duration = Duration::from_secs(2);
+/// How long the pointer rests on a core before its load tooltip shows.
+const CORE_TIP_DELAY: Duration = Duration::from_millis(250);
 
 // Process list column widths.
 const COL_PID: f32 = 56.;
@@ -91,12 +96,59 @@ enum SortBy {
     Priority,
 }
 
-/// What a process looked like before a saved rule changed it, so turning
-/// rules off can put it back.
-struct Original {
+/// A process that a saved rule applies to.
+struct Managed {
     exe: String,
-    affinity: Option<usize>,
-    priority: Option<Priority>,
+    /// The rule's key (`Rule::key`).
+    rule: String,
+    /// What the rule wants, as last applied.
+    target: Target,
+    /// Its settings before any rule changed it, put back when rules are
+    /// turned off or the rule goes. `None` if no rule has changed it.
+    original: Option<(Option<usize>, Option<Priority>)>,
+    state: Hold,
+    drifts: sys::drift::DriftLog,
+}
+
+/// Where a managed process stands. Anything but `Applied` is left alone
+/// until the process restarts or its rule changes.
+enum Hold {
+    /// The rule is applied, and put back if something changes it.
+    Applied,
+    /// Windows refused the change.
+    Failed(ApplyError),
+    /// Something else kept changing it, so re-applying stopped.
+    GaveUp(String),
+    /// Changed by hand with Apply.
+    Paused,
+}
+
+/// Put a process back as it was before its rule: each setting the rule set
+/// returns to what it had, or to Windows' default (all cores, Normal) if it
+/// already had the rule's value then, e.g. left over from an earlier
+/// session (`sys::restore_value`). The settings it now has, or `None` if
+/// there was nothing to restore or Windows refused.
+fn restore(pid: u32, m: &Managed, system_mask: usize) -> Option<(Option<usize>, Option<Priority>)> {
+    let (Hold::Applied, Some((before_affinity, before_priority))) = (&m.state, m.original) else { return None };
+    let affinity = sys::restore_value(m.target.affinity, before_affinity, system_mask);
+    let priority = sys::restore_value(m.target.priority, before_priority, Priority::Normal);
+    if affinity.is_none() && priority.is_none() {
+        return None;
+    }
+    match proc::apply(pid, affinity, priority) {
+        Ok(()) => {
+            sys::log::write(&format!(
+                "restored: {} (pid {pid}): {}",
+                m.exe,
+                describe(affinity, priority, system_mask)
+            ));
+            Some((affinity, priority))
+        }
+        Err(e) => {
+            sys::log::write(&format!("restore failed: {} (pid {pid}): {e}", m.exe));
+            None
+        }
+    }
 }
 
 // Palette
@@ -120,6 +172,59 @@ struct Status {
     error: bool,
 }
 
+/// The right-click menu on a process, a saved rule or a system rule: the
+/// saved rule it.s for (`key`), the system rule (`system`, by path), what to
+/// call it, and where it opened. Both are `None` for a process without rules.
+struct RuleMenu {
+    key: Option<String>,
+    system: Option<String>,
+    name: String,
+    at: Point<Pixels>,
+}
+
+/// A scrollbar thumb being dragged: which pane, and where on the thumb it
+/// was grabbed (pixels from the thumb's top).
+struct ScrollDrag {
+    handle: ScrollHandle,
+    grab: f32,
+}
+
+/// Where a pane's scrollbar thumb goes, in pixels from the top of the pane:
+/// `(top, height)`. `None` when everything fits and nothing scrolls.
+fn thumb_geometry(view: f32, max: f32, offset: f32) -> Option<(f32, f32)> {
+    if view <= 0. || max <= 0.5 {
+        return None;
+    }
+    let height = (view * view / (view + max)).clamp(24_f32.min(view), view);
+    let top = (view - height) * (-offset / max).clamp(0., 1.);
+    Some((top, height))
+}
+
+/// The scroll offset that puts the thumb's top at `top` (inverse of
+/// `thumb_geometry`).
+fn offset_for_thumb(view: f32, max: f32, height: f32, top: f32) -> f32 {
+    let travel = view - height;
+    if travel <= 0. {
+        return 0.;
+    }
+    -(top.clamp(0., travel) / travel) * max
+}
+
+/// A plain text tooltip box.
+fn tip_box(text: String) -> Div {
+    div()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(SURFACE))
+        .text_xs()
+        .text_color(rgb(TEXT))
+        .whitespace_nowrap()
+        .child(text)
+}
+
 struct AffinityApp {
     focus: FocusHandle,
     procs: Vec<ProcInfo>,
@@ -139,11 +244,20 @@ struct AffinityApp {
     selected_writable: bool,
 
     config: Config,
-    /// PIDs a saved rule has been applied to (or tried: `None` = failed),
-    /// with their previous settings.
-    enforced: HashMap<u32, Option<Original>>,
-    /// Why a saved rule couldn't be applied, by PID: (exe, error).
-    failed: HashMap<u32, (String, ApplyError)>,
+    /// Processes a saved rule applies to. Empty while rules are off.
+    managed: HashMap<ProcKey, Managed>,
+    /// The key of the rule matching each running process, by PID, whether
+    /// or not rules are on.
+    matches: HashMap<u32, String>,
+    /// Full paths of processes a path rule might match, looked up once.
+    paths: HashMap<ProcKey, Option<String>>,
+    /// "Apply & remember" saves a rule for the selected process's full path
+    /// rather than its exe name.
+    match_path: bool,
+    /// The key of the saved rule open in the detail panel, if any.
+    editing: Option<String>,
+    /// The process whose details the editor goes back to when it closes.
+    edit_return: Option<u32>,
     /// Running as administrator.
     elevated: bool,
     autostart: bool,
@@ -178,6 +292,26 @@ struct AffinityApp {
     /// Logical processors on the machine, for CPU percentages.
     cpu_count: u32,
     sort_by: SortBy,
+    /// Scroll positions of the process list and the detail panel, for
+    /// their scrollbars.
+    list_scroll: UniformListScrollHandle,
+    detail_scroll: ScrollHandle,
+    /// A scrollbar thumb being dragged.
+    scroll_drag: Option<ScrollDrag>,
+    /// The core button under the pointer and where the pointer is, for the
+    /// load tooltip that follows it.
+    core_hover: Option<(usize, Point<Pixels>)>,
+    /// Set when a core button saw the current mouse move, so the window can
+    /// tell the pointer has left every core (even one that's gone).
+    core_hover_seen: bool,
+    /// When the pointer came onto the cores; the tooltip shows once it has
+    /// rested there for `CORE_TIP_DELAY`.
+    core_tip_since: Option<Instant>,
+    /// When a showing tooltip was last hidden by leaving the cores, so
+    /// crossing the gap to the next core doesn't restart the delay.
+    core_tip_left: Option<Instant>,
+    /// The open right-click menu, if any.
+    rule_menu: Option<RuleMenu>,
     /// Show the one-time question about daily update checks (first start).
     ask_updates: bool,
     status: Option<Status>,
@@ -253,8 +387,12 @@ impl AffinityApp {
             selected_path: None,
             selected_writable: true,
             config,
-            enforced: HashMap::new(),
-            failed: HashMap::new(),
+            managed: HashMap::new(),
+            matches: HashMap::new(),
+            paths: HashMap::new(),
+            match_path: false,
+            editing: None,
+            edit_return: None,
             elevated,
             autostart,
             helper: sys::HelperState::read(),
@@ -270,6 +408,14 @@ impl AffinityApp {
             core_load: Vec::new(),
             cpu_count: proc::processor_count(),
             sort_by: SortBy::Name,
+            list_scroll: UniformListScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
+            scroll_drag: None,
+            core_hover: None,
+            core_hover_seen: false,
+            core_tip_since: None,
+            core_tip_left: None,
+            rule_menu: None,
             ask_updates,
             status: None,
             hwnd: None,
@@ -337,42 +483,20 @@ impl AffinityApp {
     fn ingest(&mut self, procs: Vec<ProcInfo>, cx: &mut Context<Self>) {
         self.helper = sys::HelperState::read();
         self.maybe_start_helper(cx);
+        let live: HashSet<ProcKey> = procs.iter().map(key_of).collect();
+        self.managed.retain(|k, _| live.contains(k));
+        self.paths.retain(|k, _| live.contains(k));
         let live: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
-        self.enforced.retain(|pid, _| live.contains(pid));
-        self.failed.retain(|pid, _| live.contains(pid));
 
         // Not on the first pass: rules applied to what was already running
         // at startup (or when rules are turned back on) aren't news.
         let announce = !self.procs.is_empty();
         let mut applied_now: Vec<(String, String)> = Vec::new();
         let mut procs = procs;
-        if self.config.rules_enabled {
-            for p in procs.iter_mut() {
-                if self.enforced.contains_key(&p.pid) {
-                    continue;
-                }
-                let Some(rule) = self.config.rule_for(&p.name) else { continue };
-                let mask = rule.affinity.map(|m| m as usize & self.system_mask);
-                let original = Original { exe: p.name.clone(), affinity: p.affinity, priority: p.priority };
-                // Recorded even on failure so a protected process isn't retried forever.
-                match proc::apply(p.pid, mask, rule.priority) {
-                    Ok(()) => {
-                        let what = describe(mask, rule.priority, self.system_mask);
-                        sys::log::write(&format!("rule applied: {} (pid {}): {what}", p.name, p.pid));
-                        applied_now.push((p.name.clone(), format!("{}: {what}", p.name)));
-                        p.affinity = mask.or(p.affinity);
-                        p.priority = rule.priority.or(p.priority);
-                        self.enforced.insert(p.pid, Some(original));
-                    }
-                    Err(e) => {
-                        sys::log::write(&format!("rule failed: {} (pid {}): {e}", p.name, p.pid));
-                        self.failed.insert(p.pid, (p.name.clone(), e));
-                        self.enforced.insert(p.pid, None);
-                    }
-                }
-            }
+        self.matches.clear();
+        for p in procs.iter_mut() {
+            self.enforce(p, &mut applied_now);
         }
-
         if announce {
             for (exe, text) in applied_now {
                 self.notify_rule(&exe, text);
@@ -405,14 +529,14 @@ impl AffinityApp {
         let mut stats = HashMap::with_capacity(procs.len());
         for p in procs {
             let Some(u) = p.usage else { continue };
-            let prev = self.stats.get(&p.pid).filter(|s| s.started == u.started);
+            let prev = self.stats.get(&p.pid).filter(|s| s.started == p.started);
             let cpu = prev.and_then(|s| cpu_percent(u.cpu_time - s.cpu_time.min(u.cpu_time), now - s.at, self.cpu_count));
             let avg = match (cpu, prev.and_then(|s| s.cpu.map(|_| s.avg))) {
                 (Some(c), Some(avg)) => avg * 0.6 + c * 0.4,
                 (Some(c), None) => c,
                 (None, _) => 0.0,
             };
-            stats.insert(p.pid, Stat { started: u.started, cpu_time: u.cpu_time, at: now, cpu, avg, memory: u.memory });
+            stats.insert(p.pid, Stat { started: p.started, cpu_time: u.cpu_time, at: now, cpu, avg, memory: u.memory });
         }
         self.stats = stats;
     }
@@ -423,28 +547,100 @@ impl AffinityApp {
         cx.notify();
     }
 
+    /// Bring one process in line with its rule: apply it to a new process,
+    /// apply it again if the rule changed or something else changed the
+    /// process, or put the process back once no rule matches.
+    fn enforce(&mut self, p: &mut ProcInfo, applied_now: &mut Vec<(String, String)>) {
+        let key = key_of(p);
+        let path = if rules::wants_path(&self.config.rules, &p.name) {
+            self.paths.entry(key).or_insert_with(|| proc::image_path(p.pid)).clone()
+        } else {
+            None
+        };
+        let rule = rules::find(&self.config.rules, &p.name, path.as_deref()).cloned();
+        if let Some(r) = &rule {
+            self.matches.insert(p.pid, r.key());
+        }
+        if !self.config.rules_enabled {
+            return;
+        }
+        // A turned-off rule still matches (so a name rule doesn't take over
+        // from a turned-off path rule) but applies nothing.
+        let Some(rule) = rule.filter(|r| r.enabled) else {
+            if let Some(m) = self.managed.remove(&key) {
+                if let Some((affinity, priority)) = restore(p.pid, &m, self.system_mask) {
+                    p.affinity = affinity.or(p.affinity);
+                    p.priority = priority.or(p.priority);
+                }
+            }
+            return;
+        };
+        let target = Target::of(&rule, self.system_mask);
+        let rule_key = rule.key();
+
+        // Same rule as last pass: only put it back if something changed it.
+        if let Some(m) = self.managed.get_mut(&key).filter(|m| m.rule == rule_key && m.target == target) {
+            if !matches!(m.state, Hold::Applied) {
+                return;
+            }
+            let Some(how) = rules::drift(target, p.affinity, p.priority, self.elevated, self.system_mask) else { return };
+            if m.drifts.too_many(Instant::now()) {
+                let why = sys::drift::gave_up(&how);
+                sys::log::write(&format!("rule stopped: {} (pid {}): {why}", p.name, p.pid));
+                m.state = Hold::GaveUp(why);
+                return;
+            }
+            match proc::apply(p.pid, target.affinity, target.priority) {
+                Ok(()) => {
+                    sys::log::write(&format!("rule re-applied: {} (pid {}): it had {how}", p.name, p.pid));
+                    p.affinity = target.affinity.or(p.affinity);
+                    p.priority = target.priority.or(p.priority);
+                }
+                Err(e) => {
+                    sys::log::write(&format!("rule re-apply failed: {} (pid {}): {e}", p.name, p.pid));
+                    m.state = Hold::Failed(e);
+                }
+            }
+            return;
+        }
+
+        // A new process, or its rule changed. Keep what it had before any
+        // rule touched it. A failure is recorded too, so a protected process
+        // isn't retried every pass.
+        let earlier = self.managed.get(&key).map(|m| m.original);
+        let what = describe(target.affinity, target.priority, self.system_mask);
+        let (state, original) = match proc::apply(p.pid, target.affinity, target.priority) {
+            Ok(()) => {
+                sys::log::write(&format!("rule applied: {} (pid {}): {what}", p.name, p.pid));
+                if earlier.is_none() {
+                    applied_now.push((p.name.clone(), format!("{}: {what}", p.name)));
+                }
+                let original = earlier.flatten().unwrap_or((p.affinity, p.priority));
+                p.affinity = target.affinity.or(p.affinity);
+                p.priority = target.priority.or(p.priority);
+                (Hold::Applied, Some(original))
+            }
+            Err(e) => {
+                sys::log::write(&format!("rule failed: {} (pid {}): {e}", p.name, p.pid));
+                (Hold::Failed(e), earlier.flatten())
+            }
+        };
+        self.managed.insert(
+            key,
+            Managed { exe: p.name.clone(), rule: rule_key, target, original, state, drifts: Default::default() },
+        );
+    }
+
     fn set_rules_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         sys::log::write(if enabled { "saved rules turned on" } else { "saved rules turned off; restoring the processes they changed" });
         self.config.rules_enabled = enabled;
         if enabled {
-            self.enforced.clear();
-            self.failed.clear();
+            self.managed.clear();
             let procs = std::mem::take(&mut self.procs);
             self.ingest(procs, cx);
             self.set_status("Saved rules are on", false);
         } else {
-            let mut restored = 0;
-            for (pid, original) in self.enforced.drain() {
-                let Some(o) = original else { continue };
-                if proc::apply(pid, o.affinity, o.priority).is_ok() {
-                    restored += 1;
-                    if let Some(p) = self.procs.iter_mut().find(|p| p.pid == pid) {
-                        p.affinity = o.affinity;
-                        p.priority = o.priority;
-                    }
-                }
-            }
-            self.failed.clear();
+            let restored = self.restore_where(|_| true);
             self.set_status(format!("Saved rules are off ({restored} process(es) restored)"), false);
         }
         if let Err(e) = self.config.save() {
@@ -452,6 +648,24 @@ impl AffinityApp {
         }
         self.sync_tray();
         cx.notify();
+    }
+
+    /// Put back, and stop managing, the processes whose rule key passes
+    /// `which`. Returns how many were restored.
+    fn restore_where(&mut self, which: impl Fn(&str) -> bool) -> usize {
+        let keys: Vec<ProcKey> = self.managed.iter().filter(|(_, m)| which(&m.rule)).map(|(k, _)| *k).collect();
+        let mut restored = 0;
+        for k in keys {
+            let Some(m) = self.managed.remove(&k) else { continue };
+            if let Some((affinity, priority)) = restore(k.pid, &m, self.system_mask) {
+                restored += 1;
+                if let Some(p) = self.procs.iter_mut().find(|p| key_of(p) == k) {
+                    p.affinity = affinity.or(p.affinity);
+                    p.priority = priority.or(p.priority);
+                }
+            }
+        }
+        restored
     }
 
     /// Push current state into the tray menu.
@@ -464,18 +678,22 @@ impl AffinityApp {
             .rules
             .iter()
             .map(|r| {
-                let running = self.procs.iter().filter(|p| p.name.eq_ignore_ascii_case(&r.exe)).count();
-                let mut parts = vec![r.exe.clone()];
+                let key = r.key();
+                let running = self.matches.values().filter(|k| **k == key).count();
+                let mut parts = vec![r.label().to_string()];
                 if let Some(m) = r.affinity {
                     parts.push(format!("cores {}", format_mask(m as usize, self.system_mask)));
                 }
                 if let Some(p) = r.priority {
                     parts.push(p.label().to_string());
                 }
+                if !r.enabled {
+                    parts.push("disabled".into());
+                }
                 if running > 0 {
                     parts.push(format!("{running} running"));
                 }
-                if self.rule_needs_helper(&r.exe) {
+                if self.rule_needs_helper(&key) {
                     parts.push("needs a system rule".into());
                 }
                 RuleLine { exe: r.exe.clone(), label: parts.join("  ·  ") }
@@ -491,13 +709,18 @@ impl AffinityApp {
 
     /// A running process for this rule was refused access: it runs as a
     /// service or as administrator, so only a system rule can change it.
-    fn rule_needs_helper(&self, exe: &str) -> bool {
-        self.failed.values().any(|(e, err)| err.access_denied && e.eq_ignore_ascii_case(exe))
+    fn rule_needs_helper(&self, rule: &str) -> bool {
+        self.managed.values().any(|m| m.rule == rule && matches!(&m.state, Hold::Failed(e) if e.access_denied))
     }
 
-    /// The error for this rule's running processes, if any couldn't be changed.
-    fn rule_error(&self, exe: &str) -> Option<&ApplyError> {
-        self.failed.values().find(|(e, _)| e.eq_ignore_ascii_case(exe)).map(|(_, err)| err)
+    /// Why this rule isn't in force on one of its running processes, if so.
+    fn rule_problem(&self, rule: &str) -> Option<String> {
+        self.managed.values().filter(|m| m.rule == rule).find_map(|m| match &m.state {
+            Hold::Failed(e) => Some(format!("Couldn't apply: {e}")),
+            // "something else keeps changing it (...); stopped re-applying"
+            Hold::GaveUp(why) => Some(why[..1].to_uppercase() + &why[1..]),
+            Hold::Applied | Hold::Paused => None,
+        })
     }
 
     fn show_window(&mut self, cx: &mut Context<Self>) {
@@ -923,6 +1146,11 @@ impl AffinityApp {
 
     fn apply_as_system_rule(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.selected_path.clone() else { return };
+        if self.edit_mask == 0 {
+            self.set_status("Pick at least one CPU core", true);
+            cx.notify();
+            return;
+        }
         let priority = match self.edit_priority {
             Some(Priority::Realtime) => {
                 self.set_status("System rules can't use Realtime: it can freeze Windows. Pick High or lower.", true);
@@ -931,7 +1159,7 @@ impl AffinityApp {
             }
             p => p.and_then(to_system_priority),
         };
-        let rule = sys::SystemRule { path, affinity: Some(self.edit_mask as u64), priority };
+        let rule = sys::SystemRule { path, affinity: Some(self.edit_mask as u64), priority, enabled: true };
         if let Err(e) = rule.validate() {
             self.set_status(format!("Can't save that rule: {e}"), true);
             cx.notify();
@@ -945,7 +1173,37 @@ impl AffinityApp {
 
     fn remove_system_rule(&mut self, path: String, cx: &mut Context<Self>) {
         let rules = self.helper.rules.iter().filter(|r| !sys::same_path(&r.path, &path)).cloned().collect();
-        self.save_system_rules(rules, "System rule removed", cx);
+        self.save_system_rules(rules, "System rule removed. The helper puts back what it changed.", cx);
+    }
+
+    /// Turns a system rule off (the helper puts back what it changed) or
+    /// back on, through the same administrator prompt as saving one.
+    fn set_system_rule_enabled(&mut self, path: String, on: bool, cx: &mut Context<Self>) {
+        let rules = self
+            .helper
+            .rules
+            .iter()
+            .map(|r| sys::SystemRule { enabled: if sys::same_path(&r.path, &path) { on } else { r.enabled }, ..r.clone() })
+            .collect();
+        let done = if on {
+            "System rule enabled. The helper applies it within a few seconds."
+        } else {
+            "System rule disabled. The helper puts back what it changed."
+        };
+        self.save_system_rules(rules, done, cx);
+    }
+
+    /// The system rule for the selected process: by its full path, or by exe
+    /// name when Windows won't give the path and only one rule could match.
+    fn selected_system_rule(&self) -> Option<&sys::SystemRule> {
+        let (_, name) = self.selected.as_ref()?;
+        match &self.selected_path {
+            Some(path) => self.helper.rules.iter().find(|r| sys::same_path(&r.path, path)),
+            None => {
+                let mut named = self.helper.rules.iter().filter(|r| r.exe_name().eq_ignore_ascii_case(name));
+                named.next().filter(|_| named.next().is_none())
+            }
+        }
     }
 
     fn open_about(&mut self, cx: &mut Context<Self>) {
@@ -968,7 +1226,7 @@ impl AffinityApp {
             .procs
             .iter()
             .enumerate()
-            .filter(|(_, p)| !self.rules_only || self.has_rule(&p.name))
+            .filter(|(_, p)| !self.rules_only || self.has_rule(p))
             .filter(|(_, p)| {
                 needle.is_empty()
                     || p.name.to_lowercase().contains(&needle)
@@ -996,8 +1254,8 @@ impl AffinityApp {
     }
 
     /// A saved rule, or a system rule for an exe of this name.
-    fn has_rule(&self, exe: &str) -> bool {
-        self.config.rule_for(exe).is_some() || self.helper.rules.iter().any(|r| r.exe_name().eq_ignore_ascii_case(exe))
+    fn has_rule(&self, p: &ProcInfo) -> bool {
+        self.matches.contains_key(&p.pid) || self.helper.rules.iter().any(|r| r.exe_name().eq_ignore_ascii_case(&p.name))
     }
 
     fn toggle_rules_only(&mut self, cx: &mut Context<Self>) {
@@ -1009,12 +1267,16 @@ impl AffinityApp {
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(p) = self.procs.get(ix) else { return };
         self.selected = Some((p.pid, p.name.clone()));
-        let rule = self.config.rule_for(&p.name);
+        self.editing = None;
+        let rule = self.matches.get(&p.pid).and_then(|k| self.config.rule(k));
+        self.match_path = rule.is_some_and(|r| r.path.is_some());
         self.edit_mask = p
             .affinity
             .or(rule.and_then(|r| r.affinity.map(|m| m as usize)))
             .unwrap_or(self.system_mask);
-        self.edit_priority = p.priority.or(rule.and_then(|r| r.priority));
+        // A new rule leaves the priority alone unless one is picked; an
+        // existing rule shows what it enforces.
+        self.edit_priority = rule.and_then(|r| r.priority);
         self.selected_path = proc::image_path(p.pid);
         self.selected_writable = proc::can_change(p.pid);
         self.status = None;
@@ -1036,17 +1298,9 @@ impl AffinityApp {
             cx.notify();
             return;
         }
-        let original = self
-            .procs
-            .iter()
-            .find(|p| p.pid == pid)
-            .map(|p| Original { exe: p.name.clone(), affinity: p.affinity, priority: p.priority });
+        let Some(before) = self.procs.iter().find(|p| p.pid == pid).cloned() else { return };
+        let key = key_of(&before);
         let result = proc::apply(pid, Some(self.edit_mask), self.edit_priority);
-        // A manual change takes the process out of rule management...
-        let earlier = self.enforced.remove(&pid).flatten();
-        if result.is_ok() {
-            self.failed.remove(&pid);
-        }
         match &result {
             Ok(()) => {
                 if let Some(p) = self.procs.iter_mut().find(|p| p.pid == pid) {
@@ -1062,44 +1316,301 @@ impl AffinityApp {
             Err(e) => self.set_status(format!("{name}: {e}"), true),
         }
 
-        if remember {
-            self.config.upsert(Rule {
-                exe: name.clone(),
-                affinity: Some(self.edit_mask as u64),
-                priority: self.edit_priority,
-            });
-            // ...unless it's being remembered: then turning rules off should
-            // restore what it was before any rule touched it.
-            self.enforced.insert(pid, earlier.or(original));
-            match self.config.save() {
-                Ok(()) if result.is_ok() => {
-                    sys::log::write(&format!("rule saved for {name}"));
-                    self.set_status(format!("Applied and saved rule for {name}"), false)
-                }
-                Ok(()) => {}
-                Err(e) => self.set_status(format!("Couldn't save rule: {e}"), true),
+        if !remember {
+            // A rule would put its settings back within a pass, so it leaves
+            // this process alone until it restarts.
+            if let Some(m) = self.managed.get_mut(&key).filter(|_| result.is_ok()) {
+                m.state = Hold::Paused;
+                sys::log::write(&format!("rule paused for {name} (pid {pid}): changed by hand"));
+                self.set_status(format!("Applied to {name} ({pid}). Its rule leaves it alone until it restarts."), false);
             }
-            self.sync_tray();
+            cx.notify();
+            return;
         }
-        cx.notify();
-    }
 
-    fn remove_rule(&mut self, exe: String, cx: &mut Context<Self>) {
-        self.config.rules.retain(|r| r.exe != exe);
-        self.failed.retain(|_, (e, _)| !e.eq_ignore_ascii_case(&exe));
-        // Processes keep their current settings; just stop tracking them.
-        self.enforced
-            .retain(|_, o| o.as_ref().is_none_or(|o| !o.exe.eq_ignore_ascii_case(&exe)));
-        if let Err(e) = self.config.save() {
-            self.set_status(format!("Couldn't save: {e}"), true);
-        } else {
-            sys::log::write(&format!("rule removed for {exe}"));
-            self.set_status(format!("Removed rule for {exe}"), false);
+        let path = if self.match_path { self.selected_path.clone() } else { None };
+        let rule = Rule { exe: name.clone(), path, affinity: Some(self.edit_mask as u64), priority: self.edit_priority, enabled: true };
+        if self.config.rules_enabled {
+            // Turning rules off later restores what it had before any rule.
+            let earlier = self.managed.get(&key).and_then(|m| m.original);
+            let (state, original) = match &result {
+                Ok(()) => (Hold::Applied, Some(earlier.unwrap_or((before.affinity, before.priority)))),
+                Err(e) => (Hold::Failed(e.clone()), earlier),
+            };
+            let target = Target::of(&rule, self.system_mask);
+            self.managed.insert(
+                key,
+                Managed { exe: name.clone(), rule: rule.key(), target, original, state, drifts: Default::default() },
+            );
+        }
+        self.matches.insert(pid, rule.key());
+        let label = rule.label().to_string();
+        self.config.upsert(rule);
+        match self.config.save() {
+            Ok(()) if result.is_ok() => {
+                sys::log::write(&format!("rule saved for {label}"));
+                self.set_status(format!("Applied and saved rule for {label}"), false)
+            }
+            Ok(()) => {}
+            Err(e) => self.set_status(format!("Couldn't save rule: {e}"), true),
         }
         self.sync_tray();
         cx.notify();
     }
 
+    /// Open a saved rule in the detail panel.
+    fn edit_rule(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(rule) = self.config.rule(&key) else { return };
+        self.edit_mask = rule
+            .affinity
+            .map(|m| m as usize & self.system_mask)
+            .filter(|m| *m != 0)
+            .unwrap_or(self.system_mask);
+        self.edit_priority = rule.priority;
+        // Opened from a process's details (or its right-click menu): go back
+        // to it afterwards.
+        self.edit_return = self.selected.as_ref().map(|s| s.0).filter(|pid| self.matches.get(pid) == Some(&key));
+        self.editing = Some(key);
+        self.selected = None;
+        self.status = None;
+        cx.notify();
+    }
+
+    /// Closes the rule editor and shows the details of the process it was
+    /// opened from, or else a running process the rule matches, if any.
+    fn stop_editing(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.editing.take() else { return };
+        let running = |pid: &u32| self.procs.iter().position(|p| p.pid == *pid);
+        let ix = self
+            .edit_return
+            .take()
+            .and_then(|pid| running(&pid))
+            .or_else(|| self.matches.iter().filter(|(_, k)| **k == key).map(|(pid, _)| *pid).min().and_then(|pid| running(&pid)));
+        match ix {
+            Some(ix) => self.select(ix, cx),
+            None => {
+                self.selected = None;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Save the rule being edited and apply it to its running processes now
+    /// rather than on the next pass.
+    fn save_rule(&mut self, cx: &mut Context<Self>) {
+        let Some(mut rule) = self.editing.as_ref().and_then(|k| self.config.rule(k)).cloned() else { return };
+        if self.edit_mask == 0 {
+            self.set_status("Pick at least one CPU core", true);
+            cx.notify();
+            return;
+        }
+        rule.affinity = Some(self.edit_mask as u64);
+        rule.priority = self.edit_priority;
+        let label = rule.label().to_string();
+        self.config.upsert(rule);
+        let saved = self.config.save();
+        self.enforce_all();
+        self.stop_editing(cx);
+        match saved {
+            Ok(()) => {
+                sys::log::write(&format!("rule changed for {label}"));
+                self.set_status(format!("Saved rule for {label}"), false);
+            }
+            Err(e) => self.set_status(format!("Couldn't save rule: {e}"), true),
+        }
+        self.refilter();
+        self.sync_tray();
+        cx.notify();
+    }
+
+    /// Runs the rules over every known process now, after a rule changed,
+    /// instead of waiting for the next pass.
+    fn enforce_all(&mut self) {
+        let mut procs = std::mem::take(&mut self.procs);
+        let mut applied = Vec::new();
+        for p in procs.iter_mut() {
+            self.enforce(p, &mut applied);
+        }
+        self.procs = procs;
+    }
+
+    /// Turns one saved rule off (its processes are restored) or back on.
+    fn set_rule_enabled(&mut self, key: String, on: bool, cx: &mut Context<Self>) {
+        let Some(rule) = self.config.rules.iter_mut().find(|r| r.key() == key) else { return };
+        rule.enabled = on;
+        let label = rule.label().to_string();
+        match self.config.save() {
+            Ok(()) => {
+                sys::log::write(&format!("rule {} for {label}", if on { "enabled" } else { "disabled" }));
+                self.set_status(
+                    if on {
+                        format!("Enabled the rule for {label}")
+                    } else {
+                        format!("Disabled the rule for {label}; the processes it changed are restored")
+                    },
+                    false,
+                );
+            }
+            Err(e) => self.set_status(format!("Couldn't save: {e}"), true),
+        }
+        self.enforce_all();
+        self.refilter();
+        self.sync_tray();
+        cx.notify();
+    }
+
+    /// Opens the right-click menu for a rule (or a process without one).
+    fn open_rule_menu(
+        &mut self,
+        key: Option<String>,
+        system: Option<String>,
+        name: String,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu_open = false;
+        self.rule_menu = Some(RuleMenu { key, system, name, at });
+        cx.notify();
+    }
+
+    /// The right-click menu, over a backdrop that closes it on any click
+    /// outside it. It opens at the pointer, kept inside the window.
+    fn render_rule_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        let menu = self.rule_menu.as_ref()?;
+        let rule = menu.key.as_deref().and_then(|k| self.config.rule(k));
+        let item = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .px_3()
+                .py(px(7.))
+                .rounded_md()
+                .text_sm()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(HOVER)))
+                .child(label)
+        };
+        let close = |this: &mut Self, cx: &mut Context<Self>| {
+            this.rule_menu = None;
+            cx.notify();
+        };
+
+        const W: f32 = 210.;
+        const H: f32 = 230.;
+        let view = window.viewport_size();
+        let x = menu.at.x.min(view.width - px(W + 4.)).max(px(4.));
+        let y = menu.at.y.min(view.height - px(H)).max(px(4.));
+
+        let body = div()
+            .absolute()
+            .left(x)
+            .top(y)
+            .w(px(W))
+            .p_1()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .shadow_lg()
+            .occlude()
+            .child(div().px_3().pt_1().pb_1().text_xs().text_color(rgb(MUTED)).truncate().child(menu.name.clone()));
+        let system = menu
+            .system
+            .as_deref()
+            .and_then(|p| self.helper.rules.iter().find(|r| sys::same_path(&r.path, p)));
+        let separator = || div().my_1().h(px(1.)).bg(rgb(BORDER));
+        let mut body = body;
+        if let (Some(rule), Some(key)) = (rule, menu.key.clone()) {
+            let on = rule.enabled;
+            let (edit_key, toggle_key, remove_key) = (key.clone(), key.clone(), key);
+            body = body
+                .child(item("rm-edit", "Edit rule").on_click(cx.listener(move |this, _, _, cx| {
+                    close(this, cx);
+                    this.edit_rule(edit_key.clone(), cx);
+                })))
+                .child(item("rm-toggle", if on { "Disable rule" } else { "Enable rule" }).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        close(this, cx);
+                        this.set_rule_enabled(toggle_key.clone(), !on, cx);
+                    },
+                )))
+                .child(item("rm-remove", "Remove rule").text_color(rgb(ERROR)).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        close(this, cx);
+                        this.remove_rule(remove_key.clone(), cx);
+                    },
+                )));
+        }
+        if let Some(sys_rule) = system {
+            let on = sys_rule.enabled;
+            let (toggle_path, remove_path) = (sys_rule.path.clone(), sys_rule.path.clone());
+            if rule.is_some() {
+                body = body.child(separator());
+            }
+            body = body
+                .child(
+                    item("rm-sys-toggle", if on { "Disable system rule" } else { "Enable system rule" }).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            close(this, cx);
+                            this.set_system_rule_enabled(toggle_path.clone(), !on, cx);
+                        }),
+                    ),
+                )
+                .child(item("rm-sys-remove", "Remove system rule").text_color(rgb(ERROR)).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        close(this, cx);
+                        this.remove_system_rule(remove_path.clone(), cx);
+                    },
+                )))
+                .child(div().px_3().pb_1().text_xs().text_color(rgb(MUTED)).child("System rules ask for administrator approval."));
+        }
+        if rule.is_none() && system.is_none() {
+            body = body.child(
+                div()
+                    .px_3()
+                    .py(px(7.))
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("No saved rule. Select it and use Apply & remember to make one."),
+            );
+        }
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| close(this, cx)))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| close(this, cx))),
+                )
+                .child(body),
+        )
+    }
+
+    /// Delete a saved rule and put back the processes it changed. Another
+    /// rule (a name rule, when a path rule goes) takes over on the next pass.
+    fn remove_rule(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(label) = self.config.rule(&key).map(|r| r.label().to_string()) else { return };
+        self.config.rules.retain(|r| r.key() != key);
+        let restored = self.restore_where(|k| k == key);
+        self.matches.retain(|_, k| *k != key);
+        if self.editing.as_deref() == Some(key.as_str()) {
+            self.stop_editing(cx);
+        }
+        if let Err(e) = self.config.save() {
+            self.set_status(format!("Couldn't save: {e}"), true);
+        } else {
+            sys::log::write(&format!("rule removed for {label}"));
+            self.set_status(format!("Removed rule for {label} ({restored} process(es) restored)"), false);
+        }
+        self.sync_tray();
+        cx.notify();
+    }
     fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
         let want = !self.autostart;
         match config::set_autostart(want) {
@@ -1450,17 +1961,24 @@ impl AffinityApp {
                         let ix = *this.visible.get(row)?;
                         let p = &this.procs[ix];
                         let is_sel = selected_pid == Some(p.pid);
-                        let has_rule = this.config.rule_for(&p.name).is_some();
-                        // A system rule for this exe name: Some(true) if the
-                        // helper reports it applied, Some(false) if not (yet).
+                        let rule_key = this.matches.get(&p.pid).cloned();
+                        // Some(on/off) when a saved rule matches.
+                        let has_rule = rule_key.as_deref().and_then(|k| this.config.rule(k)).map(|r| r.enabled);
+                        // A system rule for this exe name, and how it stands:
+                        // applied, waiting or failed, or disabled.
                         let system_rule = this
                             .helper
                             .rules
                             .iter()
                             .find(|r| r.exe_name().eq_ignore_ascii_case(&p.name))
-                            .map(|r| {
-                                this.helper.running
-                                    && this.helper.status_for(&r.path).is_some_and(|s| s.state == sys::State::Applied)
+                            .map(|r| match r.enabled {
+                                false => ((SURFACE, MUTED), "system rule · disabled"),
+                                true if this.helper.running
+                                    && this.helper.status_for(&r.path).is_some_and(|s| s.state == sys::State::Applied) =>
+                                {
+                                    ((0x1f4d36, 0x8fe3b0), "system rule")
+                                }
+                                true => ((0x4a3d1c, 0xe6c87a), "system rule · not applied"),
                             });
                         let dim = p.priority.is_none();
                         let stat = this.stats.get(&p.pid);
@@ -1480,6 +1998,14 @@ impl AffinityApp {
                                 .when(is_sel, |d| d.bg(rgb(SELECTED)))
                                 .when(!is_sel, |d| d.hover(|s| s.bg(rgb(HOVER))))
                                 .on_click(cx.listener(move |this, _, _, cx| this.select(ix, cx)))
+                                .on_mouse_down(MouseButton::Right, {
+                                    let name = p.name.clone();
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        this.select(ix, cx);
+                                        let system = this.selected_system_rule().map(|r| r.path.clone());
+                                        this.open_rule_menu(rule_key.clone(), system, name.clone(), ev.position, cx);
+                                    })
+                                })
                                 .child(
                                     div()
                                         .flex_1()
@@ -1488,19 +2014,8 @@ impl AffinityApp {
                                         .gap_2()
                                         .overflow_hidden()
                                         .child(div().truncate().child(p.name.clone()))
-                                        .when(has_rule, |d| {
-                                            d.child(
-                                                div()
-                                                    .text_xs()
-                                                    .px_1()
-                                                    .rounded_sm()
-                                                    .bg(rgb(0x24406e))
-                                                    .text_color(rgb(0xa9c8ff))
-                                                    .child("rule"),
-                                            )
-                                        })
-                                        .when_some(system_rule, |d, applied| {
-                                            let (bg, fg) = if applied { (0x1f4d36, 0x8fe3b0) } else { (0x4a3d1c, 0xe6c87a) };
+                                        .when_some(has_rule, |d, on| {
+                                            let (bg, fg) = if on { (0x24406e, 0xa9c8ff) } else { (SURFACE, MUTED) };
                                             d.child(
                                                 div()
                                                     .text_xs()
@@ -1508,7 +2023,18 @@ impl AffinityApp {
                                                     .rounded_sm()
                                                     .bg(rgb(bg))
                                                     .text_color(rgb(fg))
-                                                    .child(if applied { "system rule" } else { "system rule · not applied" }),
+                                                    .child(if on { "rule" } else { "rule · disabled" }),
+                                            )
+                                        })
+                                        .when_some(system_rule, |d, ((bg, fg), label)| {
+                                            d.child(
+                                                div()
+                                                    .text_xs()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .bg(rgb(bg))
+                                                    .text_color(rgb(fg))
+                                                    .child(label),
                                             )
                                         }),
                                 )
@@ -1532,7 +2058,16 @@ impl AffinityApp {
                     .collect::<Vec<_>>()
             }),
         )
-        .flex_1();
+        .track_scroll(&self.list_scroll)
+        .size_full();
+
+        let handle = self.list_scroll.0.borrow().base_handle.clone();
+        let list = div()
+            .flex_1()
+            .min_h(px(0.))
+            .relative()
+            .child(list)
+            .when_some(self.scrollbar("list-scrollbar", &handle, cx), |d, bar| d.child(bar));
 
         div()
             .flex_1()
@@ -1541,6 +2076,121 @@ impl AffinityApp {
             .min_w(px(0.))
             .child(header)
             .child(list)
+    }
+
+    /// A thin scrollbar over a pane's right edge, following `handle`. The
+    /// thumb can be dragged, and clicking the track moves the thumb there.
+    /// Nothing is drawn when the pane's contents fit.
+    fn scrollbar(&self, id: &'static str, handle: &ScrollHandle, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let view = f32::from(handle.bounds().size.height);
+        let max = f32::from(handle.max_offset().y);
+        let (top, height) = thumb_geometry(view, max, f32::from(handle.offset().y))?;
+        let dragging = self.scroll_drag.as_ref().is_some_and(|d| d.handle.bounds() == handle.bounds());
+
+        let on_track = handle.clone();
+        let on_thumb = handle.clone();
+        Some(
+            div()
+                .id(id)
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(px(10.))
+                .occlude()
+                // The track hides mouse moves from the window behind it, so
+                // it drives the drag itself while the pointer is over it.
+                .on_mouse_move(cx.listener(Self::drag_scrollbar))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        // Centre the thumb on the click, then drag from there.
+                        let y = f32::from(ev.position.y - on_track.bounds().origin.y);
+                        let offset = offset_for_thumb(view, max, height, y - height / 2.);
+                        on_track.set_offset(gpui::point(on_track.offset().x, px(offset)));
+                        this.scroll_drag = Some(ScrollDrag { handle: on_track.clone(), grab: height / 2. });
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id((id, 1usize))
+                        .absolute()
+                        .right(px(2.))
+                        .top(px(top))
+                        .w(px(6.))
+                        .h(px(height))
+                        .rounded_full()
+                        .bg(if dragging { rgba(0xffffff66) } else { rgba(0xffffff2e) })
+                        .hover(|s| s.bg(rgba(0xffffff52)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                let y = f32::from(ev.position.y - on_thumb.bounds().origin.y);
+                                this.scroll_drag = Some(ScrollDrag { handle: on_thumb.clone(), grab: y - top });
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                ),
+        )
+    }
+
+    /// The pointer moved over core `i`. Coming onto the cores starts the
+    /// tooltip delay, unless a tooltip was showing a moment ago (moving
+    /// along the grid crosses the gaps between buttons).
+    fn hover_core(&mut self, i: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.core_hover_seen = true;
+        if self.core_hover.is_none() {
+            let now = Instant::now();
+            let warm = self.core_tip_left.is_some_and(|t| t.elapsed() < CORE_TIP_DELAY);
+            self.core_tip_since = Some(if warm { now.checked_sub(CORE_TIP_DELAY).unwrap_or(now) } else { now });
+            if !warm {
+                // Repaint once the delay is up, even if the pointer stays still.
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(CORE_TIP_DELAY).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+        }
+        self.core_hover = Some((i, at));
+        cx.notify();
+    }
+
+    /// The load tooltip for the core button under the pointer. It sits just
+    /// left of the pointer, clear of the hand cursor, follows it as it moves
+    /// and shows the load as it updates.
+    fn render_core_tip(&self, window: &Window) -> Option<Div> {
+        let (i, at) = self.core_hover?;
+        if self.core_tip_since.is_none_or(|t| t.elapsed() < CORE_TIP_DELAY) {
+            return None;
+        }
+        let text = match self.core_load.get(i) {
+            Some(load) => format!("Core {i}: {:.0}% busy", load * 100.),
+            None => format!("Core {i}: load not available"),
+        };
+        let right = window.viewport_size().width - at.x + px(10.);
+        Some(tip_box(text).absolute().right(right).top(at.y - px(11.)))
+    }
+
+    /// Moves a dragged scrollbar thumb with the mouse; ends the drag once the
+    /// button is up (including if it was released outside the window).
+    fn drag_scrollbar(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = &self.scroll_drag else { return };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.scroll_drag = None;
+            cx.notify();
+            return;
+        }
+        let h = &drag.handle;
+        let view = f32::from(h.bounds().size.height);
+        let max = f32::from(h.max_offset().y);
+        if let Some((_, height)) = thumb_geometry(view, max, f32::from(h.offset().y)) {
+            let top = f32::from(ev.position.y - h.bounds().origin.y) - drag.grab;
+            h.set_offset(gpui::point(h.offset().x, px(offset_for_thumb(view, max, height, top))));
+            cx.notify();
+        }
     }
 
     /// A column header that sorts the list by its column when clicked.
@@ -1560,107 +2210,261 @@ impl AffinityApp {
         )
     }
 
+    /// The CPU affinity grid (presets, per-core load) and the priority chips,
+    /// editing `edit_mask` and `edit_priority`. The "Don't change" chip
+    /// (`None`) leaves the priority alone. `current` is the selected
+    /// process's priority right now, shown in the section title.
+    fn render_pickers(&self, current: Option<Priority>, cx: &mut Context<Self>) -> (Div, Div) {
+        let cores = (0..usize::BITS as usize)
+            .filter(|i| self.system_mask & (1 << i) != 0)
+            .map(|i| {
+                let on = self.edit_mask & (1 << i) != 0;
+                let load = self.core_load.get(i).copied();
+                div()
+                    .id(("core", i))
+                    // Shows the core's load next to the pointer (`render_core_tip`).
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                        this.hover_core(i, ev.position, cx)
+                    }))
+                    .relative()
+                    .overflow_hidden()
+                    .w(px(38.))
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .text_xs()
+                    .cursor_pointer()
+                    .border_1()
+                    .when(on, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)).text_color(rgb(0xffffff)))
+                    .when(!on, |d| {
+                        d.bg(rgb(SURFACE))
+                            .border_color(rgb(BORDER))
+                            .text_color(rgb(MUTED))
+                            .hover(|s| s.bg(rgb(HOVER)))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_mask ^= 1 << i;
+                        cx.notify();
+                    }))
+                    .when_some(load, |d, load| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(26. * load))
+                                .bg(if on { rgba(0xffffff40) } else { rgba(ACCENT << 8 | 0x59) }),
+                        )
+                    })
+                    .child(div().relative().child(i.to_string()))
+            });
+
+        let n = self.system_mask.count_ones() as usize;
+        let half_lo: usize = (0..n / 2).fold(0, |m, i| m | 1 << i) & self.system_mask;
+        let half_hi = self.system_mask & !half_lo;
+        let even: usize = (0..n).step_by(2).fold(0, |m, i| m | 1 << i) & self.system_mask;
+        let odd = self.system_mask & !even;
+
+        let presets = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .child(chip("p-all", "All", self.edit_mask == self.system_mask, cx.listener(|this, _, _, cx| {
+                this.edit_mask = this.system_mask;
+                cx.notify();
+            })))
+            .child(chip("p-lo", "First half", self.edit_mask == half_lo, cx.listener(move |this, _, _, cx| {
+                this.edit_mask = half_lo;
+                cx.notify();
+            })))
+            .child(chip("p-hi", "Second half", self.edit_mask == half_hi, cx.listener(move |this, _, _, cx| {
+                this.edit_mask = half_hi;
+                cx.notify();
+            })))
+            .child(chip("p-even", "Even", self.edit_mask == even, cx.listener(move |this, _, _, cx| {
+                this.edit_mask = even;
+                cx.notify();
+            })))
+            .child(chip("p-odd", "Odd", self.edit_mask == odd, cx.listener(move |this, _, _, cx| {
+                this.edit_mask = odd;
+                cx.notify();
+            })))
+            // A starting point for picking a few cores by hand; Apply and
+            // Save refuse an empty pick.
+            .child(chip("p-none", "None", self.edit_mask == 0, cx.listener(|this, _, _, cx| {
+                this.edit_mask = 0;
+                cx.notify();
+            })));
+
+        let keep = chip("prio-keep", "Don't change", self.edit_priority.is_none(), cx.listener(|this, _, _, cx| {
+            this.edit_priority = None;
+            cx.notify();
+        }));
+        let priorities = div().flex().flex_wrap().gap_1().child(keep).children(Priority::ALL.map(|p| {
+            chip(
+                SharedString::from(format!("prio-{}", p.label())),
+                p.label(),
+                self.edit_priority == Some(p),
+                cx.listener(move |this, _, _, cx| {
+                    this.edit_priority = Some(p);
+                    cx.notify();
+                }),
+            )
+        }));
+
+        let affinity = section(
+            format!("CPU affinity · {} of {}", self.edit_mask.count_ones(), n),
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().flex().flex_wrap().gap_1().children(cores))
+                .when(!self.core_load.is_empty(), |d| {
+                    d.child(div().text_xs().text_color(rgb(MUTED)).child("Bars show each core's load right now."))
+                })
+                .child(presets),
+        );
+        let title = match current {
+            Some(p) => format!("Priority · now {}", p.label()),
+            None => "Priority".to_string(),
+        };
+        (affinity, section(title, priorities))
+    }
+
+    /// The detail panel while a saved rule is open for editing.
+    fn render_rule_editor(&self, panel: Stateful<Div>, rule: &Rule, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (affinity, priority) = self.render_pickers(None, cx);
+        let key = rule.key();
+        let running = self.matches.values().filter(|k| **k == key).count();
+        let scope = match &rule.path {
+            Some(p) => format!("Only {p}"),
+            None => format!("Any process named {}", rule.exe),
+        };
+        panel
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("EDIT SAVED RULE"))
+                    .child(div().text_lg().text_color(rgb(TEXT)).truncate().child(rule.exe.clone()))
+                    .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(scope))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!("{running} running now"))),
+            )
+            .child(affinity)
+            .child(priority)
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(button("save-rule", "Save rule", true, cx.listener(|this, _, _, cx| this.save_rule(cx))))
+                    .child(button("cancel-edit", "Cancel", false, cx.listener(|this, _, _, cx| this.stop_editing(cx)))),
+            )
+            .child(self.saved_rule_buttons(rule, false, cx))
+    }
+
+    /// Small buttons for a saved rule: Edit (unless it's already open),
+    /// Disable or Enable, and Remove.
+    fn saved_rule_buttons(&self, rule: &Rule, with_edit: bool, cx: &mut Context<Self>) -> Div {
+        let small = |b: Stateful<Div>| b.px_2().py_1().text_xs();
+        let on = rule.enabled;
+        let (edit_key, toggle_key, remove_key) = (rule.key(), rule.key(), rule.key());
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .when(with_edit, |d| {
+                d.child(small(button("act-edit", "Edit rule", false, cx.listener(move |this, _, _, cx| {
+                    this.edit_rule(edit_key.clone(), cx)
+                }))))
+            })
+            .child(small(button(
+                "act-toggle",
+                if on { "Disable rule" } else { "Enable rule" },
+                false,
+                cx.listener(move |this, _, _, cx| this.set_rule_enabled(toggle_key.clone(), !on, cx)),
+            )))
+            .child(
+                small(button("act-remove", "Remove rule", false, cx.listener(move |this, _, _, cx| {
+                    this.remove_rule(remove_key.clone(), cx)
+                })))
+                .text_color(rgb(ERROR)),
+            )
+    }
+
+    /// The selected process's saved and system rules, with buttons to edit,
+    /// disable or remove them. `None` when it has neither.
+    fn render_rule_actions(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let pid = self.selected.as_ref()?.0;
+        let saved = self.matches.get(&pid).and_then(|k| self.config.rule(k)).cloned();
+        let system = self.selected_system_rule().cloned();
+        if saved.is_none() && system.is_none() {
+            return None;
+        }
+        let small = |b: Stateful<Div>| b.px_2().py_1().text_xs();
+        let heading = |text: String| div().text_xs().text_color(rgb(MUTED)).truncate().child(text);
+        let mut col = div().flex().flex_col().gap_2();
+        if let Some(rule) = &saved {
+            let state = if rule.enabled { "" } else { " · disabled" };
+            col = col
+                .child(heading(format!("SAVED RULE{state} · {}", rule.label())))
+                .child(self.saved_rule_buttons(rule, true, cx));
+        }
+        if let Some(rule) = system {
+            let on = rule.enabled;
+            let state = if on { "" } else { " · disabled" };
+            let (toggle_path, remove_path) = (rule.path.clone(), rule.path.clone());
+            col = col
+                .child(heading(format!("SYSTEM RULE{state} · {}", rule.exe_name())))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(small(button(
+                            "act-sys-toggle",
+                            if on { "Disable system rule" } else { "Enable system rule" },
+                            false,
+                            cx.listener(move |this, _, _, cx| this.set_system_rule_enabled(toggle_path.clone(), !on, cx)),
+                        )))
+                        .child(
+                            small(button("act-sys-remove", "Remove system rule", false, cx.listener(move |this, _, _, cx| {
+                                this.remove_system_rule(remove_path.clone(), cx)
+                            })))
+                            .text_color(rgb(ERROR)),
+                        ),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child("System rules ask for administrator approval."));
+        }
+        Some(col)
+    }
+
     fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div()
             .id("detail")
-            .w(px(340.))
-            .flex_none()
+            .size_full()
             .flex()
             .flex_col()
             .gap_5()
             .p_4()
-            .bg(rgb(PANEL))
-            .border_l_1()
-            .border_color(rgb(BORDER))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.detail_scroll);
 
-        let panel = match &self.selected {
-            None => panel.child(
+        let editing = self.editing.as_ref().and_then(|k| self.config.rule(k)).cloned();
+        let panel = match (&editing, &self.selected) {
+            (Some(rule), _) => self.render_rule_editor(panel, rule, cx),
+            (None, None) => panel.child(
                 div()
                     .text_sm()
                     .text_color(rgb(MUTED))
                     .child("Select a process to change its CPU cores and priority."),
             ),
-            Some((pid, name)) => {
-                let cores = (0..usize::BITS as usize)
-                    .filter(|i| self.system_mask & (1 << i) != 0)
-                    .map(|i| {
-                        let on = self.edit_mask & (1 << i) != 0;
-                        let load = self.core_load.get(i).copied();
-                        div()
-                            .id(("core", i))
-                            .relative()
-                            .overflow_hidden()
-                            .w(px(38.))
-                            .h(px(28.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_md()
-                            .text_xs()
-                            .cursor_pointer()
-                            .border_1()
-                            .when(on, |d| d.bg(rgb(ACCENT)).border_color(rgb(ACCENT)).text_color(rgb(0xffffff)))
-                            .when(!on, |d| {
-                                d.bg(rgb(SURFACE))
-                                    .border_color(rgb(BORDER))
-                                    .text_color(rgb(MUTED))
-                                    .hover(|s| s.bg(rgb(HOVER)))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.edit_mask ^= 1 << i;
-                                cx.notify();
-                            }))
-                            .when_some(load, |d, load| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .right_0()
-                                        .bottom_0()
-                                        .h(px(26. * load))
-                                        .bg(if on { rgba(0xffffff40) } else { rgba(ACCENT << 8 | 0x59) }),
-                                )
-                            })
-                            .child(div().relative().child(i.to_string()))
-                    });
-
-                let n = self.system_mask.count_ones() as usize;
-                let half_lo: usize = (0..n / 2).fold(0, |m, i| m | 1 << i) & self.system_mask;
-                let half_hi = self.system_mask & !half_lo;
-                let even: usize = (0..n).step_by(2).fold(0, |m, i| m | 1 << i) & self.system_mask;
-
-                let presets = div()
-                    .flex()
-                    .gap_1()
-                    .child(chip("p-all", "All", self.edit_mask == self.system_mask, cx.listener(|this, _, _, cx| {
-                        this.edit_mask = this.system_mask;
-                        cx.notify();
-                    })))
-                    .child(chip("p-lo", "First half", self.edit_mask == half_lo, cx.listener(move |this, _, _, cx| {
-                        this.edit_mask = half_lo;
-                        cx.notify();
-                    })))
-                    .child(chip("p-hi", "Second half", self.edit_mask == half_hi, cx.listener(move |this, _, _, cx| {
-                        this.edit_mask = half_hi;
-                        cx.notify();
-                    })))
-                    .child(chip("p-even", "Even", self.edit_mask == even, cx.listener(move |this, _, _, cx| {
-                        this.edit_mask = even;
-                        cx.notify();
-                    })));
-
-                let priorities = div().flex().flex_wrap().gap_1().children(Priority::ALL.map(|p| {
-                    chip(
-                        SharedString::from(format!("prio-{}", p.label())),
-                        p.label(),
-                        self.edit_priority == Some(p),
-                        cx.listener(move |this, _, _, cx| {
-                            this.edit_priority = Some(p);
-                            cx.notify();
-                        }),
-                    )
-                }));
+            (None, Some((pid, name))) => {
+                let current = self.procs.iter().find(|p| p.pid == *pid).and_then(|p| p.priority);
+                let (affinity, priority_section) = self.render_pickers(current, cx);
 
                 panel
                     .child(
@@ -1681,19 +2485,8 @@ impl AffinityApp {
                                 line
                             })),
                     )
-                    .child(section(
-                        format!("CPU affinity · {} of {}", self.edit_mask.count_ones(), n),
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().flex().flex_wrap().gap_1().children(cores))
-                            .when(!self.core_load.is_empty(), |d| {
-                                d.child(div().text_xs().text_color(rgb(MUTED)).child("Bars show each core's load right now."))
-                            })
-                            .child(presets),
-                    ))
-                    .child(section("Priority".to_string(), priorities))
+                    .child(affinity)
+                    .child(priority_section)
                     .when(self.edit_priority == Some(Priority::Realtime), |d| {
                         d.child(
                             div()
@@ -1715,6 +2508,28 @@ impl AffinityApp {
                     } else {
                         self.render_system_rule_offer(cx)
                     })
+                    .when(self.selected_writable && self.selected_path.is_some(), |d| {
+                        let path = self.selected_path.clone().unwrap_or_default();
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(checkbox(
+                                    "match-path",
+                                    "Remember for this path only",
+                                    self.match_path,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.match_path = !this.match_path;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .when(self.match_path, |d| {
+                                    d.child(div().text_xs().text_color(rgb(MUTED)).truncate().child(path))
+                                }),
+                        )
+                    })
+                    .when_some(self.render_rule_actions(cx), |d, actions| d.child(actions))
             }
         };
 
@@ -1728,7 +2543,16 @@ impl AffinityApp {
             None => panel,
         };
 
-        panel.child(self.render_rules(cx)).child(self.render_system_rules(cx))
+        let panel = panel.child(self.render_rules(cx)).child(self.render_system_rules(cx));
+        div()
+            .w(px(340.))
+            .flex_none()
+            .relative()
+            .bg(rgb(PANEL))
+            .border_l_1()
+            .border_color(rgb(BORDER))
+            .child(panel)
+            .when_some(self.scrollbar("detail-scrollbar", &self.detail_scroll, cx), |d, bar| d.child(bar))
     }
 
     /// In place of Apply, for a process Affinity can't change itself.
@@ -1854,6 +2678,7 @@ impl AffinityApp {
                 .collect::<Vec<_>>()
                 .join(" · ");
                 let (text, color) = match self.helper.status_for(&r.path) {
+                    _ if !r.enabled => ("Disabled: not applied".to_string(), MUTED),
                     Some(s) => match s.state {
                         sys::State::Applied => (format!("Applied ({} running)", s.detail), OK),
                         sys::State::Waiting => ("Not running".to_string(), MUTED),
@@ -1862,6 +2687,7 @@ impl AffinityApp {
                     },
                     None => ("Not checked yet".to_string(), MUTED),
                 };
+                let (menu_path, name) = (r.path.clone(), r.exe_name().to_string());
                 div()
                     .flex()
                     .items_center()
@@ -1872,11 +2698,24 @@ impl AffinityApp {
                     .bg(rgb(SURFACE))
                     .child(
                         div()
+                            .id(SharedString::from(format!("sys-{}", r.path)))
                             .flex_1()
                             .min_w(px(0.))
                             .flex()
                             .flex_col()
-                            .child(div().text_sm().text_color(rgb(TEXT)).truncate().child(r.exe_name().to_string()))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    this.open_rule_menu(None, Some(menu_path.clone()), name.clone(), ev.position, cx)
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(if r.enabled { TEXT } else { MUTED }))
+                                    .truncate()
+                                    .child(r.exe_name().to_string()),
+                            )
                             .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(summary))
                             .child(div().text_xs().text_color(rgb(color)).truncate().child(text)),
                     )
@@ -1904,7 +2743,7 @@ impl AffinityApp {
                 .child("“Apply & remember” saves a rule. Rules are re-applied whenever that program starts.")
         } else {
             div().flex().flex_col().gap_1().children(self.config.rules.iter().map(|r| {
-                let exe = r.exe.clone();
+                let key = r.key();
                 let summary = [
                     r.affinity.map(|m| format!("Cores {}", format_mask(m as usize, self.system_mask))),
                     r.priority.map(|p| p.label().to_string()),
@@ -1913,10 +2752,10 @@ impl AffinityApp {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · ");
-                let problem = if self.rule_needs_helper(&r.exe) {
+                let problem = if self.rule_needs_helper(&key) {
                     Some("Can't change it directly: make it a system rule".to_string())
                 } else {
-                    self.rule_error(&r.exe).map(|e| format!("Couldn't apply: {e}"))
+                    self.rule_problem(&key)
                 };
                 div()
                     .flex()
@@ -1925,28 +2764,50 @@ impl AffinityApp {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(if self.editing.as_deref() == Some(key.as_str()) { SELECTED } else { SURFACE }))
                     .child(
                         div()
+                            .id(SharedString::from(format!("edit-{key}")))
                             .flex_1()
                             .min_w(px(0.))
+                            .cursor_pointer()
+                            .on_click({
+                                let key = key.clone();
+                                cx.listener(move |this, _, _, cx| this.edit_rule(key.clone(), cx))
+                            })
+                            .on_mouse_down(MouseButton::Right, {
+                                let (key, name) = (key.clone(), r.label().to_string());
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    this.open_rule_menu(Some(key.clone()), None, name.clone(), ev.position, cx)
+                                })
+                            })
                             .flex()
                             .flex_col()
-                            .child(div().text_sm().text_color(rgb(TEXT)).truncate().child(r.exe.clone()))
-                            .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(summary))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(if r.enabled { TEXT } else { MUTED }))
+                                    .truncate()
+                                    .child(r.label().to_string()),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(if r.enabled {
+                                summary
+                            } else {
+                                format!("Disabled · {summary}")
+                            }))
                             .when_some(problem, |d, text| {
                                 d.child(div().text_xs().text_color(rgb(ERROR)).truncate().child(text))
                             }),
                     )
                     .child(
                         div()
-                            .id(SharedString::from(format!("rm-{}", r.exe)))
+                            .id(SharedString::from(format!("rm-{key}")))
                             .px_2()
                             .rounded_sm()
                             .text_color(rgb(MUTED))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(ERROR)))
-                            .on_click(cx.listener(move |this, _, _, cx| this.remove_rule(exe.clone(), cx)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove_rule(key.clone(), cx)))
                             .child("✕"),
                     )
             }))
@@ -2064,10 +2925,30 @@ impl EntityInputHandler for AffinityApp {
 }
 
 impl Render for AffinityApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            .on_mouse_move(cx.listener(Self::drag_scrollbar))
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                // Core buttons handle the move first; if none did, the
+                // pointer isn't over a core any more.
+                if !this.core_hover_seen && this.core_hover.take().is_some() {
+                    let shown = this.core_tip_since.is_some_and(|t| t.elapsed() >= CORE_TIP_DELAY);
+                    this.core_tip_left = shown.then(Instant::now);
+                    this.core_tip_since = None;
+                    cx.notify();
+                }
+                this.core_hover_seen = false;
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.scroll_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .size_full()
             .flex()
             .flex_col()
@@ -2104,6 +2985,8 @@ impl Render for AffinityApp {
                 .child(self.render_menu(cx))
             })
             .when_some(self.about, |root, tab| root.child(self.render_about(tab, cx)))
+            .when_some(self.render_rule_menu(window, cx), |root, menu| root.child(menu))
+            .when_some(self.render_core_tip(window), |root, tip| root.child(tip))
     }
 }
 
@@ -2138,6 +3021,10 @@ impl Notes {
 }
 
 /// "cores 0-3, High", for logs and notifications.
+fn key_of(p: &ProcInfo) -> ProcKey {
+    ProcKey { pid: p.pid, started: p.started }
+}
+
 fn describe(mask: Option<usize>, priority: Option<Priority>, system: usize) -> String {
     let mut parts = Vec::new();
     if let Some(m) = mask {
@@ -2339,6 +3226,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrollbar_thumb_follows_the_scroll_position() {
+        // Everything fits: no scrollbar.
+        assert_eq!(thumb_geometry(400., 0., 0.), None);
+        // Twice the view's height: a half-height thumb at the top, then the bottom.
+        assert_eq!(thumb_geometry(400., 400., 0.), Some((0., 200.)));
+        assert_eq!(thumb_geometry(400., 400., -400.), Some((200., 200.)));
+        // A very long list still gets a thumb big enough to grab.
+        let (_, h) = thumb_geometry(400., 100_000., 0.).unwrap();
+        assert_eq!(h, 24.);
+        // Dragging the thumb is the inverse, and stops at both ends.
+        assert_eq!(offset_for_thumb(400., 400., 200., 100.), -200.);
+        assert_eq!(offset_for_thumb(400., 400., 200., -50.), 0.);
+        assert_eq!(offset_for_thumb(400., 400., 200., 999.), -400.);
+    }
 
     #[test]
     fn cpu_percent_is_a_share_of_the_machine() {

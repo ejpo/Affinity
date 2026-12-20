@@ -16,12 +16,39 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "AffinityTool";
 pub const MINIMIZED_ARG: &str = "--minimized";
 
-/// Applied automatically to every process whose exe name matches.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Applied automatically to every process whose exe name (or, with `path`,
+/// full path) matches.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rule {
+    /// The exe's file name, such as `game.exe`. For a path rule, the file
+    /// name of `path`.
     pub exe: String,
+    /// Only processes started from this full path (case-insensitive). `None`
+    /// matches any process with the exe name. A path rule wins over a name
+    /// rule for the same exe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     pub affinity: Option<u64>,
     pub priority: Option<Priority>,
+    /// A turned-off rule is kept but not applied, and the processes it
+    /// changed are restored. Older configs have no field: on.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+}
+
+impl Rule {
+    /// Identifies the rule: two rules with the same key can't coexist.
+    pub fn key(&self) -> String {
+        match &self.path {
+            Some(p) => format!("path:{}", p.to_lowercase()),
+            None => format!("exe:{}", self.exe.to_lowercase()),
+        }
+    }
+
+    /// What the rule matches, for display: the exe name or the full path.
+    pub fn label(&self) -> &str {
+        self.path.as_deref().unwrap_or(&self.exe)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -44,6 +71,10 @@ pub struct Config {
 
 fn yes() -> bool {
     true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 impl Default for Config {
@@ -73,16 +104,18 @@ impl Config {
         std::fs::write(path, json).map_err(|e| e.to_string())
     }
 
-    pub fn rule_for(&self, exe: &str) -> Option<&Rule> {
-        self.rules.iter().find(|r| r.exe.eq_ignore_ascii_case(exe))
+    pub fn rule(&self, key: &str) -> Option<&Rule> {
+        self.rules.iter().find(|r| r.key() == key)
     }
 
+    /// Add a rule, or replace the one with the same key.
     pub fn upsert(&mut self, rule: Rule) {
-        match self.rules.iter_mut().find(|r| r.exe.eq_ignore_ascii_case(&rule.exe)) {
+        let key = rule.key();
+        match self.rules.iter_mut().find(|r| r.key() == key) {
             Some(existing) => *existing = rule,
             None => self.rules.push(rule),
         }
-        self.rules.sort_by_key(|r| r.exe.to_lowercase());
+        self.rules.sort_by_key(|r| (r.exe.to_lowercase(), r.path.is_some()));
     }
 }
 

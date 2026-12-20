@@ -7,6 +7,7 @@
 //! `HKLM\SOFTWARE`), so every change to a system rule needs a UAC prompt and
 //! nothing a standard process writes can steer the helper.
 
+pub mod drift;
 pub mod log;
 pub mod presence;
 pub mod reg;
@@ -188,6 +189,21 @@ pub struct SystemRule {
     pub path: String,
     pub affinity: Option<u64>,
     pub priority: Option<Priority>,
+    /// A disabled rule is kept but not applied; the helper puts back the
+    /// processes it had changed.
+    pub enabled: bool,
+}
+
+/// What to put back for one setting when its rule is removed or disabled.
+/// `None` means the rule didn't set it, so it's left alone. Otherwise the
+/// value from before the rule, unless that's what the rule sets: then the
+/// process most likely still had it from earlier (a previous Affinity
+/// session, or another tool), and Windows' default is used instead.
+pub fn restore_value<T: PartialEq>(target: Option<T>, before: Option<T>, default: T) -> Option<T> {
+    target.map(|t| match before {
+        Some(b) if b != t => b,
+        _ => default,
+    })
 }
 
 impl SystemRule {
@@ -196,20 +212,27 @@ impl SystemRule {
     }
 
     /// Stored form, e.g. `C:\Windows\System32\audiodg.exe|0x1|-`, where `-`
-    /// means "leave as it is".
+    /// means "leave as it is". A disabled rule ends in `|off`: helpers from
+    /// before disabling existed reject that line, which also leaves it unapplied.
     pub fn to_line(&self) -> String {
         let affinity = self.affinity.map_or("-".to_string(), |m| format!("{m:#x}"));
         let priority = self.priority.map_or("-", Priority::as_str);
-        format!("{}|{affinity}|{priority}", self.path)
+        let off = if self.enabled { "" } else { "|off" };
+        format!("{}|{affinity}|{priority}{off}", self.path)
     }
 
     /// Parse and validate the stored form.
     pub fn parse(line: &str) -> Result<Self, String> {
         let mut parts = line.split('|');
-        let (Some(path), Some(affinity), Some(priority), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
+        let (Some(path), Some(affinity), Some(priority), flag, None) =
+            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
         else {
             return Err(format!("not a rule: {line}"));
+        };
+        let enabled = match flag {
+            None => true,
+            Some("off") => false,
+            Some(other) => return Err(format!("not a rule setting: {other}")),
         };
         let affinity = match affinity {
             "-" => None,
@@ -222,7 +245,7 @@ impl SystemRule {
             "-" => None,
             name => Some(Priority::parse(name).ok_or_else(|| format!("not an allowed priority: {name}"))?),
         };
-        let rule = Self { path: path.to_string(), affinity, priority };
+        let rule = Self { path: path.to_string(), affinity, priority, enabled };
         rule.validate()?;
         Ok(rule)
     }
@@ -403,7 +426,7 @@ mod tests {
     use super::*;
 
     fn rule(path: &str, affinity: Option<u64>, priority: Option<Priority>) -> SystemRule {
-        SystemRule { path: path.into(), affinity, priority }
+        SystemRule { path: path.into(), affinity, priority, enabled: true }
     }
 
     #[test]
@@ -413,6 +436,22 @@ mod tests {
         assert_eq!(SystemRule::parse(&r.to_line()).unwrap(), r);
         let r = rule(r"C:\Program Files\Game\game.exe", None, Some(Priority::High));
         assert_eq!(SystemRule::parse(&r.to_line()).unwrap(), r);
+        // Disabled rules keep their settings, and older lines read as enabled.
+        let off = SystemRule { enabled: false, ..r.clone() };
+        assert_eq!(off.to_line(), r"C:\Program Files\Game\game.exe|-|High|off");
+        assert_eq!(SystemRule::parse(&off.to_line()).unwrap(), off);
+        assert!(SystemRule::parse(r"C:\x.exe|0x1|-").unwrap().enabled);
+    }
+
+    #[test]
+    fn restores_what_was_there_or_the_default() {
+        // The rule didn't set it: leave it.
+        assert_eq!(restore_value(None, Some(3), 0xff), None);
+        // Put back what it had before the rule.
+        assert_eq!(restore_value(Some(1), Some(3), 0xff), Some(3));
+        // It already had the rule's value (or it couldn't be read): default.
+        assert_eq!(restore_value(Some(1), Some(1), 0xff), Some(0xff));
+        assert_eq!(restore_value(Some(1), None, 0xff), Some(0xff));
     }
 
     #[test]
@@ -430,6 +469,7 @@ mod tests {
             r"C:\x.dll|0x1|-",
             r"C:\x.exe|0x1",
             r"C:\x.exe|0x1|-|extra",
+            r"C:\x.exe|0x1|-|off|more",
         ];
         for line in bad {
             assert!(SystemRule::parse(line).is_err(), "accepted: {line}");

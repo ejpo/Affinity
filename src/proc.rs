@@ -72,6 +72,10 @@ pub struct ProcInfo {
     /// `None` when the process can't be opened (protected / other user).
     pub priority: Option<Priority>,
     pub affinity: Option<usize>,
+    /// When the process started (FILETIME, 100 ns units), 0 if unreadable.
+    /// With the PID it tells a process apart from a later one that reuses
+    /// the PID.
+    pub started: u64,
     /// Usage figures, read only when asked for (the window is showing) and
     /// only for processes Affinity can open.
     pub usage: Option<Usage>,
@@ -80,9 +84,6 @@ pub struct ProcInfo {
 /// What a process has used so far, for the CPU and memory columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {
-    /// When the process started (FILETIME, 100 ns units). With the PID it
-    /// tells a process apart from a later one that reuses the PID.
-    pub started: u64,
     /// Kernel plus user CPU time so far, in 100 ns units.
     pub cpu_time: u64,
     /// Private working set in bytes (Task Manager's "Memory" column).
@@ -129,21 +130,24 @@ fn filetime(t: FILETIME) -> u64 {
     (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
 }
 
-/// CPU time and memory, with the query access the process list already
-/// uses; no extra access right is needed.
-fn usage(handle: HANDLE) -> Option<Usage> {
+/// Start time and CPU time so far (both 100 ns units).
+fn times(handle: HANDLE) -> Option<(u64, u64)> {
     unsafe {
         let (mut created, mut exited, mut kernel, mut user) = Default::default();
         GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).ok()?;
-        let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
-            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
-            ..Default::default()
-        };
-        let memory = K32GetProcessMemoryInfo(handle, &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS, counters.cb)
-            .as_bool()
-            .then_some(counters.PrivateWorkingSetSize);
-        Some(Usage { started: filetime(created), cpu_time: filetime(kernel) + filetime(user), memory })
+        Some((filetime(created), filetime(kernel) + filetime(user)))
     }
+}
+
+/// Private working set in bytes.
+fn memory(handle: HANDLE) -> Option<usize> {
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    unsafe { K32GetProcessMemoryInfo(handle, &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS, counters.cb) }
+        .as_bool()
+        .then_some(counters.PrivateWorkingSetSize)
 }
 
 /// Logical processors across all processor groups, for turning CPU time
@@ -153,7 +157,8 @@ pub fn processor_count() -> u32 {
 }
 
 /// Every process, sorted by name. With `with_usage`, also each one's CPU
-/// time and memory (skipped while the window is hidden).
+/// time and memory (skipped while the window is hidden). Everything is read
+/// with the query access above; no extra access right is needed.
 pub fn list_processes(with_usage: bool) -> Vec<ProcInfo> {
     let mut out = Vec::with_capacity(256);
     unsafe {
@@ -171,14 +176,18 @@ pub fn list_processes(with_usage: bool) -> Vec<ProcInfo> {
             if pid != 0 {
                 let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                let (priority, affinity, usage) = match open(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+                let (priority, affinity, started, usage) = match open(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
                     Ok(h) => {
                         let (priority, affinity) = query(h.0);
-                        (priority, affinity, if with_usage { usage(h.0) } else { None })
+                        let times = times(h.0);
+                        let usage = times
+                            .filter(|_| with_usage)
+                            .map(|(_, cpu_time)| Usage { cpu_time, memory: memory(h.0) });
+                        (priority, affinity, times.map_or(0, |t| t.0), usage)
                     }
-                    Err(_) => (None, None, None),
+                    Err(_) => (None, None, 0, None),
                 };
-                out.push(ProcInfo { pid, name, priority, affinity, usage });
+                out.push(ProcInfo { pid, name, priority, affinity, started, usage });
             }
             ok = Process32NextW(snapshot.0, &mut entry).is_ok();
         }
@@ -321,12 +330,13 @@ mod tests {
         }
         std::hint::black_box(x);
 
-        let u = find(true).usage.expect("own process can be queried");
-        assert!(u.started > 0);
+        let me = find(true);
+        let u = me.usage.expect("own process can be queried");
         assert!(u.cpu_time > 0);
         assert!(u.memory.is_some_and(|m| m > 0), "private working set is read");
-        // Same process, same start time.
-        assert_eq!(find(true).usage.unwrap().started, u.started);
+        // The start time is read either way, and stays the same.
+        assert!(me.started > 0);
+        assert_eq!(find(false).started, me.started);
         assert!(processor_count() >= system_mask().count_ones());
     }
 }

@@ -118,6 +118,16 @@ would widen the SYSTEM helper's attack surface.
 
 Picks to start with: the plan below (smarter rules and seeing what to tame), then Efficiency mode and CPU sets.
 
+### Core picker
+- [x] **"None" and "Odd" preset chips** next to All, First half, Second
+  half and Even (`render_pickers` in `src/main.rs`).
+  - **None** clears every core, as a starting point for picking a few by
+    hand. Apply and Save stay refused with "Pick at least one CPU core"
+    until one is picked, as today.
+  - **Odd** picks cores 1, 3, 5…, the complement of Even within the PC's
+    cores. On CPUs with SMT, Even and Odd roughly split the two threads of
+    each physical core.
+
 ### More process controls
 - [ ] **Efficiency mode (EcoQoS).** The power-throttling setting Task
   Manager calls "Efficiency mode" (`SetProcessInformation`,
@@ -170,18 +180,20 @@ privileges or what it reads.
   visible**, so the tray footprint in the README stays true.
 
 **Phase 2: Desired-state resolver**
-- [ ] Replace apply-once (`enforced`) with a pure resolver: processes +
+- [x] Replace apply-once (`enforced`) with a pure resolver: processes +
   rules + context (profiles, foreground window, power source) → the
   affinity and priority each process should have. Apply only on change;
   restore the original when nothing matches any more. Unit-test it.
-- [ ] Key processes by PID plus start time, so a reused PID can't inherit
+- [x] Key processes by PID plus start time, so a reused PID can't inherit
   another program's state.
-- [ ] **Drift re-apply for user rules,** with the helper's drift logic and
+- [x] **Drift re-apply for user rules,** with the helper's drift logic and
   give-up limit moved into the shared library.
-- [ ] **Match by path** as well as exe name (path looked up once per
+- [x] **Match by path** as well as exe name (path looked up once per
   process, cached). Old `config.json` files keep loading.
-- [ ] A **rule details panel** for editing a rule's settings (today rules
-  are only made from a selected process).
+- [x] A **rule details panel** for editing a rule's settings (today rules
+  are only made from a selected process). Also: a manual Apply pauses
+  the rule for that process until it restarts, and removing a rule
+  restores the processes it changed.
 
 **Phase 3: Conditions**
 - [ ] **Foreground boost:** optional "while in front" settings that replace
