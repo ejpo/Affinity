@@ -151,6 +151,8 @@ The installer is built with [Inno Setup 6](https://jrsoftware.org/isinfo.php) fr
 
 GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds and tests every pull request on Windows, and builds the installer too. Compiler warnings count as errors. Each run keeps its build (both exes and the installer) as a downloadable artifact for 7 days. `main` is protected: changes land only through a pull request whose **Build and test** check passes.
 
+Changes that never reach a build skip it: Markdown files, `.gitignore`, `.github/dependabot.yml`, `assets/icon.svg` and `tools/`. A first job compares the change with `main` and, for those, skips **Build and test**, which still counts as passed for the branch rule. Anything else builds, including `LICENSE` and `assets/THIRD_PARTY_LICENSES.txt` (both are compiled into the About panel) and any file not on that list.
+
 Each push to `main` builds again and publishes a release tagged with the version in `Cargo.toml` (e.g. `v0.1.0`). If that version is already released, the run skips publishing and leaves a notice, so **bump `version` in `Cargo.toml` in the PR that should ship a new release.**
 
 ### Regenerating assets

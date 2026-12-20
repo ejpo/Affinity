@@ -27,8 +27,71 @@ env:
   RUSTFLAGS: -D warnings -C target-feature=+crt-static
 
 jobs:
+  # Decides whether anything that reaches a build changed. Only files on
+  # the skip list below (docs and repo metadata) can skip the build; any
+  # other file, a new one included, builds. LICENSE and
+  # assets/THIRD_PARTY_LICENSES.txt are compiled into the About panel, so
+  # they build too.
+  #
+  # The workflow itself always runs: a `paths:` filter would leave the
+  # required "Build and test" check pending forever on a docs-only PR,
+  # while a job skipped by its `if:` reports as passed.
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.diff.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Compare with the base
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # A PR run checks out the merge of the PR into main, so its first
+          # parent is main. A push compares with the previous tip of main.
+          # Anything else (manual runs, a force push) builds.
+          base=""
+          if [ "$EVENT" = pull_request ]; then
+            base=$(git rev-parse HEAD^1)
+          elif [ "$EVENT" = push ] && [[ ! "$BEFORE" =~ ^0*$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            base=$BEFORE
+          fi
+          if [ -z "$base" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "Nothing to compare with: building."
+            exit 0
+          fi
+
+          build=false
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              # The skip list: never part of a build or a release.
+              *.md | .gitignore | .github/dependabot.yml | assets/icon.svg | tools/*)
+                echo "skip:  $f" ;;
+              *)
+                echo "build: $f"; build=true ;;
+            esac
+          done < <(git diff --name-only --no-renames "$base" HEAD)
+
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          if [ "$build" = false ]; then
+            echo "::notice title=No build::Only documentation or repository metadata changed, so Build and test was skipped (it counts as passed)."
+          fi
+
   build:
     name: Build and test
+    needs: changes
+    # Builds unless the changes job ran and found nothing to build. If that
+    # job itself fails, this builds anyway, so a broken check can never let
+    # a PR through untested.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.build == 'true') }}
     runs-on: windows-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
