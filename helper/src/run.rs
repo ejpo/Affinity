@@ -3,7 +3,7 @@
 //! back any that something else has changed since (up to a limit), and
 //! records what happened, for the app to show.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, FILETIME, HANDLE};
@@ -21,8 +21,9 @@ use windows::Win32::System::Threading::{
 use windows::core::PWSTR;
 
 use affinity_helper::{
-    Exit, HEARTBEAT_SECS, Mode, PASS_SECS, Priority, RuleStatus, State, SystemRule, WITH_APP_GRACE_SECS, log,
-    presence, reg, same_path,
+    Exit, HEARTBEAT_SECS, Mode, PASS_SECS, Priority, RuleStatus, State, SystemRule, WITH_APP_GRACE_SECS, drift, log,
+    restore_value,
+    drift::DriftLog, presence, reg, same_path,
 };
 
 use crate::sec;
@@ -157,15 +158,58 @@ fn apply(pid: u32, query: &Handle, rule: &SystemRule, system_mask: u64) -> Outco
     Outcome::Applied
 }
 
-/// A process may drift from its rule this many times within `DRIFT_WINDOW`
-/// and be corrected; one more and the helper stops, so it never fights
-/// another tool forever.
-const DRIFT_LIMIT: usize = 5;
-const DRIFT_WINDOW: Duration = Duration::from_secs(60);
+
+/// A process's affinity mask and priority class before a rule changed them.
+type Before = (Option<u64>, Option<u32>);
+
+/// Puts back what a removed or disabled rule changed: each setting the rule
+/// set goes back to what the process had before, or to Windows' default if
+/// it already had the rule's value then (`restore_value`). Same access as
+/// applying a rule. A Realtime original goes back as Normal: the helper
+/// never sets Realtime.
+fn restore(pid: u32, created: u64, path: &str, rule: &SystemRule, before: Before, system_mask: u64) {
+    let Ok(query) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else { return };
+    if creation_time(query.0) != created {
+        return; // exited, and the PID was reused
+    }
+    let normal = NORMAL_PRIORITY_CLASS.0;
+    let mask = restore_value(rule.affinity.map(|m| m & system_mask), before.0, system_mask);
+    let class_now = restore_value(
+        rule.priority.map(|p| class(p).0),
+        before.1.filter(|c| *c != REALTIME_PRIORITY_CLASS.0),
+        normal,
+    );
+    if mask.is_none() && class_now.is_none() {
+        return;
+    }
+    let h = match open_for_change(pid) {
+        Ok(h) => h,
+        Err(e) => {
+            log::write(&format!("pid {pid} {path}: rule removed or disabled; couldn't put it back: {e}"));
+            return;
+        }
+    };
+    let mut done = Vec::new();
+    unsafe {
+        if let Some(m) = mask {
+            match SetProcessAffinityMask(h.0, m as usize) {
+                Ok(()) => done.push(format!("cores {}", cores(m))),
+                Err(e) => done.push(format!("cores FAILED: {}", e.message().trim())),
+            }
+        }
+        if let Some(c) = class_now {
+            match SetPriorityClass(h.0, PROCESS_CREATION_FLAGS(c)) {
+                Ok(()) => done.push(format!("priority {}", priority_name(c))),
+                Err(e) => done.push(format!("priority FAILED: {}", e.message().trim())),
+            }
+        }
+    }
+    log::write(&format!("pid {pid} {path}: rule removed or disabled; put back {}", done.join(", ")));
+}
 
 /// A process's affinity mask and priority class, where readable.
 /// Query-limited access is enough for both.
-fn current(h: HANDLE) -> (Option<u64>, Option<u32>) {
+fn current(h: HANDLE) -> Before {
     let (mut proc_mask, mut sys_mask) = (0usize, 0usize);
     unsafe {
         let mask = GetProcessAffinityMask(h, &mut proc_mask, &mut sys_mask).ok().map(|_| proc_mask as u64);
@@ -204,15 +248,6 @@ fn drift(rule: &SystemRule, system_mask: u64, mask: Option<u64>, class_now: Opti
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-/// Record a drift at `now`. True once there have been more than
-/// `DRIFT_LIMIT` within `DRIFT_WINDOW`.
-fn too_many_drifts(times: &mut VecDeque<Instant>, now: Instant) -> bool {
-    times.push_back(now);
-    while times.front().is_some_and(|t| now.duration_since(*t) > DRIFT_WINDOW) {
-        times.pop_front();
-    }
-    times.len() > DRIFT_LIMIT
-}
 
 /// One status line per rule, summarising its live processes.
 fn summarise(rules: &[SystemRule], outcomes: &HashMap<(u32, u64), (String, Outcome)>) -> Vec<String> {
@@ -257,7 +292,10 @@ pub fn run() -> Exit {
     // Keyed by (pid, creation time) so a reused PID counts as a new process.
     let mut outcomes: HashMap<(u32, u64), (String, Outcome)> = HashMap::new();
     // When each process last drifted from its rule, for the give-up limit.
-    let mut drifts: HashMap<(u32, u64), VecDeque<Instant>> = HashMap::new();
+    let mut drifts: HashMap<(u32, u64), DriftLog> = HashMap::new();
+    // What each process had before its rule first changed it, to put back
+    // when the rule is removed or disabled. Kept across rule edits.
+    let mut originals: HashMap<(u32, u64), Before> = HashMap::new();
     // When Affinity was last seen gone, for the with-app grace period.
     let mut absent_since: Option<Instant> = None;
 
@@ -291,11 +329,26 @@ pub fn run() -> Exit {
                     log::write(&format!("ignoring rule {l}: {e}"));
                 }
             }
+            // Put back processes whose rule was removed or disabled.
+            let enabled = |lines: &[String]| -> Vec<SystemRule> {
+                lines.iter().filter_map(|l| SystemRule::parse(l).ok()).filter(|r| r.enabled).collect()
+            };
+            let (old, new) = (enabled(last_rules.as_deref().unwrap_or_default()), enabled(&lines));
+            for (&(pid, created), (path, outcome)) in &outcomes {
+                if !matches!(outcome, Outcome::Applied) || new.iter().any(|r| same_path(&r.path, path)) {
+                    continue;
+                }
+                if let Some(rule) = old.iter().find(|r| same_path(&r.path, path)) {
+                    let before = originals.remove(&(pid, created)).unwrap_or_default();
+                    restore(pid, created, path, rule, before, system_mask);
+                }
+            }
             outcomes.clear();
             drifts.clear();
             last_rules = Some(lines.clone());
         }
-        let rules: Vec<SystemRule> = lines.iter().filter_map(|l| SystemRule::parse(l).ok()).collect();
+        let rules: Vec<SystemRule> =
+            lines.iter().filter_map(|l| SystemRule::parse(l).ok()).filter(|r| r.enabled).collect();
 
         let mut live = HashSet::new();
         for (pid, name) in processes() {
@@ -315,11 +368,8 @@ pub fn run() -> Exit {
                 let Some(rule) = rules.iter().find(|r| same_path(&r.path, path)) else { continue };
                 let (mask, class_now) = current(query.0);
                 let Some(how) = drift(rule, system_mask, mask, class_now) else { continue };
-                if too_many_drifts(drifts.entry(key).or_default(), Instant::now()) {
-                    let why = format!(
-                        "something else keeps changing it ({how}, more than {DRIFT_LIMIT} times in a minute); \
-                         stopped re-applying"
-                    );
+                if drifts.entry(key).or_default().too_many(Instant::now()) {
+                    let why = drift::gave_up(&how);
                     log::write(&format!("pid {pid} {path}: FAILED: {why}"));
                     *outcome = Outcome::Failed(why);
                 } else {
@@ -336,7 +386,12 @@ pub fn run() -> Exit {
             }
             let path = image_path(query.0).unwrap_or_default();
             let outcome = match rules.iter().find(|r| same_path(&r.path, &path)) {
-                Some(rule) => apply(pid, &query, rule, system_mask),
+                Some(rule) => {
+                    // Only the first time: after a rule edit the process
+                    // already has the old rule's settings.
+                    originals.entry(key).or_insert_with(|| current(query.0));
+                    apply(pid, &query, rule, system_mask)
+                }
                 None => Outcome::NotOurs,
             };
             // First time this process is seen.
@@ -350,6 +405,7 @@ pub fn run() -> Exit {
         }
         outcomes.retain(|key, _| live.contains(key));
         drifts.retain(|key, _| live.contains(key));
+        originals.retain(|key, _| live.contains(key));
 
         let status = summarise(&rules, &outcomes);
         if status != last_status {
@@ -383,8 +439,8 @@ mod tests {
 
     #[test]
     fn summary_prefers_failures_then_applied() {
-        let rule = SystemRule { path: r"C:\a.exe".into(), affinity: Some(1), priority: None };
-        let other = SystemRule { path: r"C:\b.exe".into(), affinity: Some(1), priority: None };
+        let rule = SystemRule { path: r"C:\a.exe".into(), affinity: Some(1), priority: None, enabled: true };
+        let other = SystemRule { path: r"C:\b.exe".into(), affinity: Some(1), priority: None, enabled: true };
         let mut outcomes = HashMap::new();
         outcomes.insert((1, 1), (r"c:\A.EXE".to_string(), Outcome::Applied));
         outcomes.insert((2, 1), (r"C:\a.exe".to_string(), Outcome::Applied));
@@ -401,7 +457,7 @@ mod tests {
     fn skips_standard_processes() {
         let pid = std::process::id();
         let query = open(pid, PROCESS_QUERY_LIMITED_INFORMATION).unwrap();
-        let rule = SystemRule { path: image_path(query.0).unwrap(), affinity: Some(1), priority: None };
+        let rule = SystemRule { path: image_path(query.0).unwrap(), affinity: Some(1), priority: None, enabled: true };
         if sec::is_elevated() {
             return; // an elevated test run is high integrity
         }
@@ -410,7 +466,7 @@ mod tests {
 
     #[test]
     fn detects_drift_in_cores_and_priority() {
-        let rule = SystemRule { path: r"C:\a.exe".into(), affinity: Some(0x4000), priority: Some(Priority::High) };
+        let rule = SystemRule { path: r"C:\a.exe".into(), affinity: Some(0x4000), priority: Some(Priority::High), enabled: true };
         let high = HIGH_PRIORITY_CLASS.0;
         let normal = NORMAL_PRIORITY_CLASS.0;
         assert_eq!(drift(&rule, 0xffff, Some(0x4000), Some(high)), None);
@@ -432,21 +488,6 @@ mod tests {
         assert_eq!(drift(&wide, 0xffff, Some(0x4000), None), None);
     }
 
-    #[test]
-    fn gives_up_after_too_many_drifts_in_a_minute() {
-        let start = Instant::now();
-        let mut times = VecDeque::new();
-        for i in 0..DRIFT_LIMIT as u64 {
-            assert!(!too_many_drifts(&mut times, start + Duration::from_secs(i)), "drift {i}");
-        }
-        assert!(too_many_drifts(&mut times, start + Duration::from_secs(10)));
-
-        // Spread out over more than a minute, any number is fine.
-        let mut times = VecDeque::new();
-        for i in 0..20u64 {
-            assert!(!too_many_drifts(&mut times, start + Duration::from_secs(i * 15)), "drift {i}");
-        }
-    }
 
     #[test]
     fn reads_own_cores_and_priority() {

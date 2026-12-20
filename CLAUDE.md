@@ -37,7 +37,7 @@ cargo build --release --locked --workspace --target-dir target\static
   - **What it reads:** rules only from `HKLM\SOFTWARE\AffinityTool`, which only administrators can change. It never reads user-writable input.
 - **App → helper:** the app never writes HKLM itself. It runs the helper exe through UAC (`win::run_elevated`) with one of the commands `install`, `uninstall`, `set-rules`, `set-mode`.
 - **Helper → app:** the helper writes the `Status`, `Heartbeat` and `HelperVersion` values back to the same key, and the app reads them with `HelperState::read()`.
-- **Shared code:** the helper's library crate (`helper/src/lib.rs`, `reg.rs`, `task.rs`, `presence.rs`, `log.rs`) is shared by both exes, imported in the app as `sys`. It holds the rule format, the limits (the `DENIED_EXES` denylist, and no Realtime for system rules), the registry layout and the task definition. Change shared contracts there, not in copies.
+- **Shared code:** the helper's library crate (`helper/src/lib.rs`, `reg.rs`, `task.rs`, `presence.rs`, `log.rs`) is shared by both exes, imported in the app as `sys`. It holds the rule format (a disabled system rule ends in `|off`), the limits (the `DENIED_EXES` denylist, and no Realtime for system rules), `restore_value` (how a removed or disabled rule puts a setting back, used by both exes), the registry layout and the task definition. Change shared contracts there, not in copies.
 - **Helper modes** (registry value `Mode`):
   - `with-app` (the default): the task has no boot trigger. Its descriptor gives logged-on users read and run rights only, so the app can start it without a prompt.
   - **Presence marker:** the app holds the named event `Global\AffinityTool.Running` (`presence.rs`). The helper exits `WITH_APP_GRACE_SECS` after the marker disappears.
@@ -48,8 +48,9 @@ cargo build --release --locked --workspace --target-dir target\static
 ### The app
 
 - **State:** one GPUI view in `src/main.rs` holds all of it.
-- **The 2-second loop:** a timer (`REFRESH`) enumerates processes (`proc.rs`), then `ingest` applies saved rules, refreshes the helper's state and drives notifications.
-- **Restoring processes:** the original affinity and priority of each process a rule touched are remembered, so turning rules off restores them.
+- **The 2-second loop:** a timer (`REFRESH`) enumerates processes (`proc.rs`), then `ingest` refreshes the helper's state, runs `enforce` on every process and drives notifications.
+- **Rules are desired state:** `rules.rs` holds pure functions (which rule matches, a path rule winning over a name rule; the `Target` it wants; `drift`), unit-tested without real processes. `enforce` applies a target to a new process, re-applies after drift (giving up through `affinity_helper::drift`, the limit the helper also uses), and restores the process once no rule matches or its rule is disabled (`Rule::enabled`; a disabled rule still matches, so precedence holds). Processes are keyed by PID plus start time (`ProcKey`).
+- **`managed`:** each process a rule applies to, with its original settings (restored when rules are turned off or the rule is removed) and a `Hold` state. Only `Applied` is re-applied; `Failed`, `GaveUp` and `Paused` (a manual Apply) are left alone until the process restarts or the rule changes.
 - **Tray:** tray-icon events arrive on the Win32 message loop and are forwarded into the view through an `async_channel` as `TrayCmd` (`tray.rs`). `sync_tray()` pushes check states and the rules submenu back.
 - **Single instance:** a second launch signals the first through a named event (`win.rs`, `ShowSignal`) and exits.
 - **Closing the window** hides it to the tray. Only *Quit* exits.
