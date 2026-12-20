@@ -2,6 +2,7 @@
 
 mod about;
 mod config;
+mod load;
 mod proc;
 mod tray;
 mod update;
@@ -10,12 +11,12 @@ mod win;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, Div, ElementInputHandler, EntityInputHandler, FocusHandle, Hsla,
     KeyDownEvent, MouseButton, Pixels, Point, SharedString, Stateful, TitlebarOptions, UTF16Selection, Window,
-    WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size, uniform_list,
+    WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, rgba, size, uniform_list,
 };
 
 use affinity_helper as sys;
@@ -26,6 +27,69 @@ use tray::{RuleLine, Tray, TrayCmd};
 use win::Hwnd;
 
 const REFRESH: Duration = Duration::from_secs(2);
+
+// Process list column widths.
+const COL_PID: f32 = 56.;
+const COL_CPU: f32 = 56.;
+const COL_MEM: f32 = 76.;
+const COL_PRIORITY: f32 = 96.;
+const COL_CORES: f32 = 84.;
+
+/// CPU time used over `elapsed`, as a percentage of the whole machine.
+fn cpu_percent(cpu_time: u64, elapsed: Duration, cpus: u32) -> Option<f32> {
+    let secs = elapsed.as_secs_f64();
+    (secs > 0.0).then(|| (cpu_time as f64 / 1e7 / secs / f64::from(cpus.max(1)) * 100.0).clamp(0.0, 100.0) as f32)
+}
+
+/// "0%", "0.4%", "12%": one decimal place below 10%, like Task Manager.
+fn format_cpu(percent: f32) -> String {
+    if percent < 0.05 {
+        "0%".into()
+    } else if percent < 10.0 {
+        format!("{percent:.1}%")
+    } else {
+        format!("{percent:.0}%")
+    }
+}
+
+/// "840 KB", "12.5 MB", "310 MB", "1.24 GB".
+fn format_bytes(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b < KB * KB {
+        format!("{:.0} KB", b / KB)
+    } else if b < KB * KB * 100.0 {
+        format!("{:.1} MB", b / KB / KB)
+    } else if b < KB * KB * KB {
+        format!("{:.0} MB", b / KB / KB)
+    } else {
+        format!("{:.2} GB", b / KB / KB / KB)
+    }
+}
+
+/// CPU and memory figures for one process, worked out from two samples.
+struct Stat {
+    /// With the PID, identifies the process (PIDs get reused).
+    started: u64,
+    cpu_time: u64,
+    at: Instant,
+    /// Share of the whole machine over the last pass, in percent. `None`
+    /// until there are two samples.
+    cpu: Option<f32>,
+    /// Smoothed `cpu`, for sorting, so the list doesn't jump every pass.
+    avg: f32,
+    memory: Option<usize>,
+}
+
+/// Which column the process list is sorted by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortBy {
+    Name,
+    Pid,
+    Cpu,
+    Memory,
+    Priority,
+}
 
 /// What a process looked like before a saved rule changed it, so turning
 /// rules off can put it back.
@@ -107,6 +171,13 @@ struct AffinityApp {
     update_busy: bool,
     /// Show only processes that a saved or system rule matches.
     rules_only: bool,
+    /// CPU and memory per PID, only while the window is showing.
+    stats: HashMap<u32, Stat>,
+    /// Load of each core (0 to 1), indexed like mask bits; empty while hidden.
+    core_load: Vec<f32>,
+    /// Logical processors on the machine, for CPU percentages.
+    cpu_count: u32,
+    sort_by: SortBy,
     /// Show the one-time question about daily update checks (first start).
     ask_updates: bool,
     status: Option<Status>,
@@ -195,6 +266,10 @@ impl AffinityApp {
             update: None,
             update_busy: false,
             rules_only: false,
+            stats: HashMap::new(),
+            core_load: Vec::new(),
+            cpu_count: proc::processor_count(),
+            sort_by: SortBy::Name,
             ask_updates,
             status: None,
             hwnd: None,
@@ -206,7 +281,7 @@ impl AffinityApp {
             about_expanded: None,
         };
         this.refresh_helper();
-        this.ingest(proc::list_processes(), cx);
+        this.ingest(proc::list_processes(true), cx);
 
         // Daily update check, if it's turned on: shortly after startup, then
         // the timer looks again every hour.
@@ -222,15 +297,34 @@ impl AffinityApp {
         })
         .detach();
 
-        // Poll the process table off the UI thread.
+        // Poll the process table off the UI thread. CPU, memory and per-core
+        // load are only read while the window is showing.
         cx.spawn(async move |this, cx| {
+            let mut cores = load::CoreLoad::open();
             loop {
                 cx.background_executor().timer(REFRESH).await;
-                let procs = cx
+                let Ok(shown) = this.update(cx, |this, _| this.window_shown()) else { break };
+                let (procs, loads, back) = cx
                     .background_executor()
-                    .spawn(async { proc::list_processes() })
+                    .spawn(async move {
+                        let mut cores = cores;
+                        let loads = match cores.as_mut() {
+                            Some(c) if shown => c.sample(),
+                            Some(c) => {
+                                c.pause();
+                                Vec::new()
+                            }
+                            None => Vec::new(),
+                        };
+                        (proc::list_processes(shown), loads, cores)
+                    })
                     .await;
-                if this.update(cx, |this, cx| this.ingest(procs, cx)).is_err() {
+                cores = back;
+                let updated = this.update(cx, |this, cx| {
+                    this.core_load = loads;
+                    this.ingest(procs, cx)
+                });
+                if updated.is_err() {
                     break;
                 }
             }
@@ -285,6 +379,7 @@ impl AffinityApp {
             }
         }
         self.notify_system_rules();
+        self.update_stats(&procs);
         self.procs = procs;
         if let Some((pid, _)) = &self.selected {
             if !live.contains(pid) {
@@ -297,6 +392,35 @@ impl AffinityApp {
         if self.hwnd.is_none_or(|h| h.is_visible()) {
             cx.notify();
         }
+    }
+
+    /// The window is open (not hidden in the tray). True before it exists.
+    fn window_shown(&self) -> bool {
+        self.hwnd.is_none_or(|h| h.is_visible())
+    }
+
+    /// Turn this pass's CPU times into percentages, against the last pass.
+    fn update_stats(&mut self, procs: &[ProcInfo]) {
+        let now = Instant::now();
+        let mut stats = HashMap::with_capacity(procs.len());
+        for p in procs {
+            let Some(u) = p.usage else { continue };
+            let prev = self.stats.get(&p.pid).filter(|s| s.started == u.started);
+            let cpu = prev.and_then(|s| cpu_percent(u.cpu_time - s.cpu_time.min(u.cpu_time), now - s.at, self.cpu_count));
+            let avg = match (cpu, prev.and_then(|s| s.cpu.map(|_| s.avg))) {
+                (Some(c), Some(avg)) => avg * 0.6 + c * 0.4,
+                (Some(c), None) => c,
+                (None, _) => 0.0,
+            };
+            stats.insert(p.pid, Stat { started: u.started, cpu_time: u.cpu_time, at: now, cpu, avg, memory: u.memory });
+        }
+        self.stats = stats;
+    }
+
+    fn set_sort(&mut self, by: SortBy, cx: &mut Context<Self>) {
+        self.sort_by = by;
+        self.refilter();
+        cx.notify();
     }
 
     fn set_rules_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -852,6 +976,23 @@ impl AffinityApp {
             })
             .map(|(i, _)| i)
             .collect();
+        // `procs` is already in name order; the sort is stable, so ties
+        // (and processes without figures) stay in name order.
+        let stats = &self.stats;
+        let procs = &self.procs;
+        match self.sort_by {
+            SortBy::Name => {}
+            SortBy::Cpu => self.visible.sort_by(|&a, &b| {
+                let key = |i: usize| stats.get(&procs[i].pid).map_or(-1.0, |s| s.avg);
+                key(b).total_cmp(&key(a))
+            }),
+            SortBy::Pid => self.visible.sort_by_key(|&i| procs[i].pid),
+            // Highest first; processes Affinity can't read go last.
+            SortBy::Priority => self.visible.sort_by_key(|&i| std::cmp::Reverse(procs[i].priority)),
+            SortBy::Memory => self.visible.sort_by_key(|&i| {
+                std::cmp::Reverse(stats.get(&procs[i].pid).and_then(|s| s.memory).unwrap_or(0))
+            }),
+        }
     }
 
     /// A saved rule, or a system rule for an exe of this name.
@@ -1292,10 +1433,12 @@ impl AffinityApp {
             .text_color(rgb(MUTED))
             .border_b_1()
             .border_color(rgb(BORDER))
-            .child(div().flex_1().child("PROCESS"))
-            .child(div().w(px(64.)).child("PID"))
-            .child(div().w(px(104.)).child("PRIORITY"))
-            .child(div().w(px(96.)).child("CORES"));
+            .child(self.sort_header("PROCESS", SortBy::Name, div().flex_1(), cx))
+            .child(self.sort_header("PID", SortBy::Pid, div().w(px(COL_PID)), cx))
+            .child(self.sort_header("CPU", SortBy::Cpu, div().w(px(COL_CPU)), cx))
+            .child(self.sort_header("MEMORY", SortBy::Memory, div().w(px(COL_MEM)), cx))
+            .child(self.sort_header("PRIORITY", SortBy::Priority, div().w(px(COL_PRIORITY)), cx))
+            .child(div().w(px(COL_CORES)).child("CORES"));
 
         let list = uniform_list(
             "procs",
@@ -1320,6 +1463,9 @@ impl AffinityApp {
                                     && this.helper.status_for(&r.path).is_some_and(|s| s.state == sys::State::Applied)
                             });
                         let dim = p.priority.is_none();
+                        let stat = this.stats.get(&p.pid);
+                        let cpu = stat.and_then(|s| s.cpu).map(format_cpu).unwrap_or_else(|| "—".into());
+                        let memory = stat.and_then(|s| s.memory).map(format_bytes).unwrap_or_else(|| "—".into());
                         Some(
                             div()
                                 .id(("proc", p.pid))
@@ -1366,14 +1512,16 @@ impl AffinityApp {
                                             )
                                         }),
                                 )
-                                .child(div().w(px(64.)).text_color(rgb(MUTED)).child(p.pid.to_string()))
+                                .child(div().w(px(COL_PID)).text_color(rgb(MUTED)).child(p.pid.to_string()))
+                                .child(div().w(px(COL_CPU)).child(cpu))
+                                .child(div().w(px(COL_MEM)).child(memory))
                                 .child(
                                     div()
-                                        .w(px(104.))
+                                        .w(px(COL_PRIORITY))
                                         .child(p.priority.map(Priority::label).unwrap_or("—")),
                                 )
                                 .child(
-                                    div().w(px(96.)).truncate().child(
+                                    div().w(px(COL_CORES)).truncate().child(
                                         p.affinity
                                             .map(|m| format_mask(m, this.system_mask))
                                             .unwrap_or_else(|| "—".into()),
@@ -1393,6 +1541,23 @@ impl AffinityApp {
             .min_w(px(0.))
             .child(header)
             .child(list)
+    }
+
+    /// A column header that sorts the list by its column when clicked.
+    fn sort_header(&self, label: &'static str, by: SortBy, cell: Div, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.sort_by == by;
+        cell.child(
+            div()
+                .id(label)
+                .flex()
+                .gap_1()
+                .cursor_pointer()
+                .when(active, |d| d.text_color(rgb(TEXT)))
+                .hover(|s| s.text_color(rgb(TEXT)))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_sort(by, cx)))
+                .child(label)
+                .when(active, |d| d.child(if matches!(by, SortBy::Name | SortBy::Pid) { "▴" } else { "▾" })),
+        )
     }
 
     fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1421,8 +1586,11 @@ impl AffinityApp {
                     .filter(|i| self.system_mask & (1 << i) != 0)
                     .map(|i| {
                         let on = self.edit_mask & (1 << i) != 0;
+                        let load = self.core_load.get(i).copied();
                         div()
                             .id(("core", i))
+                            .relative()
+                            .overflow_hidden()
                             .w(px(38.))
                             .h(px(28.))
                             .flex()
@@ -1443,7 +1611,18 @@ impl AffinityApp {
                                 this.edit_mask ^= 1 << i;
                                 cx.notify();
                             }))
-                            .child(i.to_string())
+                            .when_some(load, |d, load| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .right_0()
+                                        .bottom_0()
+                                        .h(px(26. * load))
+                                        .bg(if on { rgba(0xffffff40) } else { rgba(ACCENT << 8 | 0x59) }),
+                                )
+                            })
+                            .child(div().relative().child(i.to_string()))
                     });
 
                 let n = self.system_mask.count_ones() as usize;
@@ -1490,7 +1669,17 @@ impl AffinityApp {
                             .flex_col()
                             .gap_1()
                             .child(div().text_lg().text_color(rgb(TEXT)).truncate().child(name.clone()))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(format!("PID {pid}"))),
+                            .child(div().text_xs().text_color(rgb(MUTED)).child({
+                                let stat = self.stats.get(pid);
+                                let mut line = format!("PID {pid}");
+                                if let Some(cpu) = stat.and_then(|s| s.cpu) {
+                                    line += &format!(" · CPU {}", format_cpu(cpu));
+                                }
+                                if let Some(memory) = stat.and_then(|s| s.memory) {
+                                    line += &format!(" · {}", format_bytes(memory));
+                                }
+                                line
+                            })),
                     )
                     .child(section(
                         format!("CPU affinity · {} of {}", self.edit_mask.count_ones(), n),
@@ -1499,6 +1688,9 @@ impl AffinityApp {
                             .flex_col()
                             .gap_2()
                             .child(div().flex().flex_wrap().gap_1().children(cores))
+                            .when(!self.core_load.is_empty(), |d| {
+                                d.child(div().text_xs().text_color(rgb(MUTED)).child("Bars show each core's load right now."))
+                            })
                             .child(presets),
                     ))
                     .child(section("Priority".to_string(), priorities))
@@ -2102,7 +2294,7 @@ fn main() {
     }
 
     gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(980.), px(640.)), cx);
+        let bounds = Bounds::centered(None, size(px(1040.), px(640.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2110,7 +2302,7 @@ fn main() {
                     title: Some(win::WINDOW_TITLE.into()),
                     ..Default::default()
                 }),
-                window_min_size: Some(size(px(760.), px(460.))),
+                window_min_size: Some(size(px(820.), px(460.))),
                 app_id: Some("AffinityTool".into()),
                 show: !start_hidden,
                 focus: !start_hidden,
@@ -2147,7 +2339,28 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+
+    #[test]
+    fn cpu_percent_is_a_share_of_the_machine() {
+        // One full core for one second on an 8-core machine: 12.5%.
+        assert_eq!(cpu_percent(10_000_000, Duration::from_secs(1), 8), Some(12.5));
+        // Every core busy: 100%, and rounding past it is capped.
+        assert_eq!(cpu_percent(80_000_000, Duration::from_secs(1), 8), Some(100.0));
+        assert_eq!(cpu_percent(90_000_000, Duration::from_secs(1), 8), Some(100.0));
+        assert_eq!(cpu_percent(0, Duration::from_secs(2), 8), Some(0.0));
+        assert_eq!(cpu_percent(5, Duration::ZERO, 8), None);
+    }
+
+    #[test]
+    fn formats_cpu_and_memory() {
+        assert_eq!(format_cpu(0.01), "0%");
+        assert_eq!(format_cpu(0.44), "0.4%");
+        assert_eq!(format_cpu(12.4), "12%");
+        assert_eq!(format_bytes(840 * 1024), "840 KB");
+        assert_eq!(format_bytes(12 * 1024 * 1024 + 512 * 1024), "12.5 MB");
+        assert_eq!(format_bytes(310 * 1024 * 1024), "310 MB");
+        assert_eq!(format_bytes(1_331_439_861), "1.24 GB");
+    }
 
     #[test]
     fn notifications_are_rate_limited() {

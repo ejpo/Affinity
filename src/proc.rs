@@ -2,20 +2,23 @@
 //! change their CPU affinity mask and priority class.
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, FILETIME, HANDLE};
+use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess,
-    GetPriorityClass, GetProcessAffinityMask, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+    GetPriorityClass, GetProcessAffinityMask, GetProcessTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
     NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, QueryFullProcessImageNameW,
     REALTIME_PRIORITY_CLASS, SetPriorityClass, SetProcessAffinityMask,
 };
+use windows::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
 use windows::core::PWSTR;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Ordered from lowest to highest, so `Ord` sorts by priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Priority {
     Idle,
     BelowNormal,
@@ -69,6 +72,21 @@ pub struct ProcInfo {
     /// `None` when the process can't be opened (protected / other user).
     pub priority: Option<Priority>,
     pub affinity: Option<usize>,
+    /// Usage figures, read only when asked for (the window is showing) and
+    /// only for processes Affinity can open.
+    pub usage: Option<Usage>,
+}
+
+/// What a process has used so far, for the CPU and memory columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    /// When the process started (FILETIME, 100 ns units). With the PID it
+    /// tells a process apart from a later one that reuses the PID.
+    pub started: u64,
+    /// Kernel plus user CPU time so far, in 100 ns units.
+    pub cpu_time: u64,
+    /// Private working set in bytes (Task Manager's "Memory" column).
+    pub memory: Option<usize>,
 }
 
 struct OwnedHandle(HANDLE);
@@ -107,7 +125,36 @@ pub fn system_mask() -> usize {
     if sys_mask == 0 { 1 } else { sys_mask }
 }
 
-pub fn list_processes() -> Vec<ProcInfo> {
+fn filetime(t: FILETIME) -> u64 {
+    (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+}
+
+/// CPU time and memory, with the query access the process list already
+/// uses; no extra access right is needed.
+fn usage(handle: HANDLE) -> Option<Usage> {
+    unsafe {
+        let (mut created, mut exited, mut kernel, mut user) = Default::default();
+        GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).ok()?;
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+            ..Default::default()
+        };
+        let memory = K32GetProcessMemoryInfo(handle, &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS, counters.cb)
+            .as_bool()
+            .then_some(counters.PrivateWorkingSetSize);
+        Some(Usage { started: filetime(created), cpu_time: filetime(kernel) + filetime(user), memory })
+    }
+}
+
+/// Logical processors across all processor groups, for turning CPU time
+/// into a share of the whole machine (as Task Manager shows it).
+pub fn processor_count() -> u32 {
+    unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1)
+}
+
+/// Every process, sorted by name. With `with_usage`, also each one's CPU
+/// time and memory (skipped while the window is hidden).
+pub fn list_processes(with_usage: bool) -> Vec<ProcInfo> {
     let mut out = Vec::with_capacity(256);
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -124,11 +171,14 @@ pub fn list_processes() -> Vec<ProcInfo> {
             if pid != 0 {
                 let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                let (priority, affinity) = match open(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
-                    Ok(h) => query(h.0),
-                    Err(_) => (None, None),
+                let (priority, affinity, usage) = match open(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+                    Ok(h) => {
+                        let (priority, affinity) = query(h.0);
+                        (priority, affinity, if with_usage { usage(h.0) } else { None })
+                    }
+                    Err(_) => (None, None, None),
                 };
-                out.push(ProcInfo { pid, name, priority, affinity });
+                out.push(ProcInfo { pid, name, priority, affinity, usage });
             }
             ok = Process32NextW(snapshot.0, &mut entry).is_ok();
         }
@@ -221,6 +271,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn priorities_sort_low_to_high() {
+        let mut all = Priority::ALL;
+        all.reverse();
+        all.sort();
+        assert_eq!(all, Priority::ALL);
+        assert!(Priority::Realtime > Priority::High && Priority::Idle < Priority::BelowNormal);
+        // Unreadable (None) sorts below every priority.
+        assert!(None < Some(Priority::Idle));
+    }
+
+    #[test]
     fn formats_masks() {
         assert_eq!(format_mask(0b1111, 0b1111), "All");
         assert_eq!(format_mask(0b1011_0111, 0xffff), "0-2, 4-5, 7");
@@ -231,7 +292,7 @@ mod tests {
     fn sets_affinity_and_priority_on_self() {
         let pid = std::process::id();
         let sys = system_mask();
-        let me = || list_processes().into_iter().find(|p| p.pid == pid).unwrap();
+        let me = || list_processes(false).into_iter().find(|p| p.pid == pid).unwrap();
         assert_eq!(me().affinity, Some(sys));
 
         apply(pid, Some(0b1), Some(Priority::BelowNormal)).unwrap();
@@ -244,5 +305,28 @@ mod tests {
         assert!(apply(pid, Some(0), None).is_err());
         assert!(can_change(pid));
         assert!(image_path(pid).is_some_and(|p| p.to_lowercase().ends_with(".exe")));
+    }
+
+    #[test]
+    fn reads_usage_with_query_access_only() {
+        let pid = std::process::id();
+        let find = |with_usage| list_processes(with_usage).into_iter().find(|p| p.pid == pid).unwrap();
+        assert_eq!(find(false).usage, None, "usage is skipped unless asked for");
+
+        // Burn some CPU so the time is measurable.
+        let start = std::time::Instant::now();
+        let mut x = 0u64;
+        while start.elapsed() < std::time::Duration::from_millis(50) {
+            x = x.wrapping_mul(31).wrapping_add(7);
+        }
+        std::hint::black_box(x);
+
+        let u = find(true).usage.expect("own process can be queried");
+        assert!(u.started > 0);
+        assert!(u.cpu_time > 0);
+        assert!(u.memory.is_some_and(|m| m > 0), "private working set is read");
+        // Same process, same start time.
+        assert_eq!(find(true).usage.unwrap().started, u.started);
+        assert!(processor_count() >= system_mask().count_ones());
     }
 }

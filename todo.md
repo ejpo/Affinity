@@ -155,16 +155,18 @@ privileges or what it reads.
 - Start with phase 1.
 
 **Phase 1: Seeing what to tame** (independent of the rule changes)
-- [ ] **CPU % and memory columns** with sortable headers (name, CPU,
-  memory). CPU % from the change in `GetProcessTimes` between passes,
+- [x] **CPU % and memory columns** with sortable headers (name, PID, CPU,
+  memory, priority). CPU % from the change in `GetProcessTimes` between passes,
   memory from the private working set (`GetProcessMemoryInfo`); both work
   with the app's existing query access. Processes it can't open show "—".
   Sort by CPU uses a smoothed value so the list doesn't jump every pass.
-- [ ] **Per-core load** drawn as bars in the core-picker grid (PDH,
+- [x] **Per-core load** drawn as bars in the core-picker grid (PDH,
   `\Processor Information(*)\% Processor Utility`), so isolation is checked
   where cores are picked. System-wide only: which cores one process runs
-  on needs ETW tracing.
-- [ ] Sample CPU, memory and per-core load **only while the window is
+  on needs ETW kernel tracing (admin rights), so a per-process view is
+  left out: the app can't trace, and the SYSTEM helper would
+  need an extra privilege and a tracing session.
+- [x] Sample CPU, memory and per-core load **only while the window is
   visible**, so the tray footprint in the README stays true.
 
 **Phase 2: Desired-state resolver**
