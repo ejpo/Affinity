@@ -86,6 +86,7 @@ Paths, registry keys and the task all use **AffinityTool**, never "Affinity": `C
 - **GitHub:** `ejpo/Affinity`. The repo uses Git's **SHA-256** object format.
 - **`main` is protected:** changes go through PRs, and the *Build and test* check must pass on a branch that's up to date with `main`.
 - **Releases:** every push to `main` publishes a release tagged `v<version>`, but only if that version doesn't exist yet. Bump `[workspace.package] version` in `Cargo.toml` in the PR, then refresh `Cargo.lock` (`cargo update --workspace --offline`) and the license list. Dependabot PRs never bump it, and releases stay manual.
+- **`windows` is pinned to GPUI's line:** `dependabot.yml` ignores minor and major `windows` bumps, because GPUI pulls in its own copy and a newer line only adds another (PR #4). Move it by hand when a GPUI update moves to a new `windows` line.
 - **Docs-only changes skip the build:** CI's *Detect changes* job skips *Build and test* (which then counts as passed) when only files on its skip list changed: `*.md`, `.gitignore`, `dependabot.yml`, `assets/icon.svg`, `tools/`. `LICENSE` and the third-party license list are compiled in, so they always build. A new kind of non-build file has to be added to that list in `ci.yml`.
 - **Commit signing:** commits are SSH-signed through 1Password, set up in this repo's config only. Each commit brings up a 1Password approval prompt for the user.
 - **Pushing:** the user pushes branches. A push that changes `.github/workflows/` over HTTPS needs `gh` to have the `workflow` scope.
