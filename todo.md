@@ -116,7 +116,7 @@ Deliberately left out: suspending or killing processes, and per-thread
 settings. They need access rights the helper doesn't have, and adding them
 would widen the SYSTEM helper's attack surface.
 
-Picks to start with: Efficiency mode, CPU sets and foreground boost.
+Picks to start with: the plan below (smarter rules and seeing what to tame), then Efficiency mode and CPU sets.
 
 ### More process controls
 - [ ] **Efficiency mode (EcoQoS).** The power-throttling setting Task
@@ -139,53 +139,77 @@ Picks to start with: Efficiency mode, CPU sets and foreground boost.
   better for games and audio. CPU sets span processor groups, so this
   would partly lift the 64-core limit.
 
-### Smarter rules (no privileges involved)
-- [ ] **Foreground boost.** Raise a program's priority only while its
-  window is in front; lower it in the background.
-- [ ] **Power-source conditions.** Rules that apply only on battery, or
-  only on mains power.
-- [ ] **Profiles.** Named sets of rules ("Gaming", "Recording") switched
-  from the tray.
-  - **Automatic activation (optional, per profile):** turn a profile on
-    while a chosen process is running, such as "Gaming" while `game.exe`
-    runs, and off again when the last copy exits. Rules the profile
-    changed are restored, like turning rules off today. Several trigger
-    processes per profile; match by exe name or full path.
-  - **Precedence:** profiles are kept in an ordered list, and the user
-    drags them to reorder it, with higher meaning stronger. When two
-    active profiles have rules for the same program, the higher one wins.
-    Under the hood each profile gets a weight from its position; the UI
-    shows only the order.
-  - **To decide:**
-    - whether precedence works per rule (the higher profile wins for the
-      programs it covers, and lower profiles still apply to the rest) or
-      per profile (only the top active profile applies). Per rule seems
-      more useful;
-    - where manual activation from the tray sits relative to automatic
-      activation;
-    - whether profiles can carry system rules. If so, switching one needs
-      the helper and a UAC prompt, unless the helper holds every
-      profile's rules in its admin-only key and switches between them
-      itself.
-    - a short delay before deactivating, so a launcher restarting its
-      game doesn't flip profiles back and forth.
-- [ ] **Child processes.** Optionally apply a rule to a program's child
-  processes too (browsers, game launchers).
-- [ ] **Match by path** for user rules too, not just exe name (system
-  rules already match by full path).
-- [ ] **Drift re-apply for user rules.** The helper already puts system
-  rules back when something changes them; the app could do the same for
-  its own rules.
-- [ ] **Import and export rules** as JSON, for backups or moving to
-  another PC.
+### Plan: smarter rules and seeing what to tame
 
-### Seeing what to tame
-- [ ] **CPU and memory columns** in the process list, with sorting, to
-  show what deserves a rule.
-- [ ] **Per-core load view,** to check a rule like "audiodg on core 14" is
-  really isolating it.
-- [ ] **Global hotkeys** to show the window or toggle rules from anywhere
-  (`RegisterHotKey`).
+Agreed 2026-12-20. One PR per phase. Nothing here changes the helper, its
+privileges or what it reads.
+
+**Decisions**
+- Profiles: precedence is **per rule**. The higher profile in the list
+  wins only for programs it has rules for; lower active profiles still
+  apply to everything else.
+- Profiles hold **user rules only** in v1. System rules keep applying as
+  today, and the helper is unchanged.
+- **Drift re-apply for user rules is on by default,** with the same give-up
+  limit as system rules (5 times a minute), shown as a failed rule.
+- Start with phase 1.
+
+**Phase 1: Seeing what to tame** (independent of the rule changes)
+- [x] **CPU % and memory columns** with sortable headers (name, PID, CPU,
+  memory, priority). CPU % from the change in `GetProcessTimes` between passes,
+  memory from the private working set (`GetProcessMemoryInfo`); both work
+  with the app's existing query access. Processes it can't open show "—".
+  Sort by CPU uses a smoothed value so the list doesn't jump every pass.
+- [x] **Per-core load** drawn as bars in the core-picker grid (PDH,
+  `\Processor Information(*)\% Processor Utility`), so isolation is checked
+  where cores are picked. System-wide only: which cores one process runs
+  on needs ETW kernel tracing (admin rights), so a per-process view is
+  left out: the app can't trace, and the SYSTEM helper would
+  need an extra privilege and a tracing session.
+- [x] Sample CPU, memory and per-core load **only while the window is
+  visible**, so the tray footprint in the README stays true.
+
+**Phase 2: Desired-state resolver**
+- [ ] Replace apply-once (`enforced`) with a pure resolver: processes +
+  rules + context (profiles, foreground window, power source) → the
+  affinity and priority each process should have. Apply only on change;
+  restore the original when nothing matches any more. Unit-test it.
+- [ ] Key processes by PID plus start time, so a reused PID can't inherit
+  another program's state.
+- [ ] **Drift re-apply for user rules,** with the helper's drift logic and
+  give-up limit moved into the shared library.
+- [ ] **Match by path** as well as exe name (path looked up once per
+  process, cached). Old `config.json` files keep loading.
+- [ ] A **rule details panel** for editing a rule's settings (today rules
+  are only made from a selected process).
+
+**Phase 3: Conditions**
+- [ ] **Foreground boost:** optional "while in front" settings that replace
+  a rule's normal ones while its window is in the foreground. A
+  foreground-window event hook (`SetWinEventHook`) so it reacts at once.
+- [ ] **Power condition:** Always, On battery or On mains
+  (`GetSystemPowerStatus`).
+
+**Phase 4: Child processes**
+- [ ] Optionally apply a rule to a program's children, found through the
+  snapshot's parent PID. A child must have started after its parent (PID
+  reuse guard), and a child's own rule wins.
+
+**Phase 5: Profiles**
+- [ ] Profiles with their own rules, optional trigger processes (exe name
+  or path), and a tray state of Auto / On / Off. Existing rules become the
+  lowest-precedence "Default" profile.
+- [ ] Drag-and-drop list for precedence (GPUI `on_drag`/`on_drop`); the
+  weight is the position.
+- [ ] About 10 seconds before an automatic profile turns off, so a
+  launcher restarting its game doesn't flip it.
+
+**Phase 6: Import and export**
+- [ ] Rules and profiles as a versioned JSON file, through the native
+  open/save dialogs. Import shows what it will add or replace first.
+  System rules aren't imported (they need the helper and UAC).
+
+Suggested releases: 0.4.0 after phases 1 and 2, 0.5.0 after 3 to 6.
 
 ## Done
 

@@ -15,11 +15,14 @@
 ## Features
 
 ### Process control
-- **Live process list** of every running process with its PID, priority class and CPU affinity, refreshed every 2 seconds. Processes you don't have rights to open (system and protected processes) are shown greyed out.
+- **Live process list** of every running process with its PID, CPU use, memory, priority class and CPU affinity, refreshed every 2 seconds. Processes you don't have rights to open (system and protected processes) are shown greyed out, with "—" for what can't be read.
+  - **CPU** is the share of the whole machine over the last 2 seconds, as in Task Manager. **Memory** is the private working set (Task Manager's *Memory* column).
+  - **Sorting:** click a column header (Process, PID, CPU, Memory or Priority). CPU sorting uses a smoothed value, so the order doesn't jump every refresh.
+  - CPU, memory and core load are only sampled while the window is open.
 - **Type to filter** by name or PID. Typing anywhere in the window filters the list, including Unicode, IME input and paste (Ctrl+V). Backspace deletes a character, Ctrl+Backspace or Esc clears the filter, and Enter selects the only match.
 - **Rules only** next to the filter shows just the running processes that a saved rule or a system rule matches.
 - **Pills on each row:** blue *rule* for a saved rule; green *system rule* when the system helper reports its rule applied, amber *system rule · not applied* when it isn't (helper stopped, waiting, or failed).
-- **CPU affinity editor** with one toggle per logical processor, plus presets: *All*, *First half*, *Second half* and *Even*.
+- **CPU affinity editor** with one toggle per logical processor, plus presets: *All*, *First half*, *Second half* and *Even*. Each toggle fills from the bottom with that core's current load, so you can check that a pinned core is really kept clear. The load is system-wide: Windows doesn't record which cores one process ran on without administrator-level tracing.
 - **Priority classes:** Idle, Below normal, Normal, Above normal, High and Realtime. Realtime needs administrator rights; without them Windows silently uses High.
 
 ### Saved rules
@@ -98,12 +101,12 @@ Measured on the release build (Windows 11, Ryzen 7 7800X3D, 16 logical cores, ab
 
 | State | Working set | Private memory | CPU |
 |---|---|---|---|
-| Window open | ~79 MB | ~93 MB | ~1.3% of one core |
+| Window open | ~80 MB | ~79 MB | ~1.0% of one core |
 | Hidden in tray | ~78 MB | ~92 MB | ~0.6% of one core |
 
 - **Executable size:** 9.0 MB for `Affinity.exe`, self-contained (the C runtime is linked in, so no Visual C++ runtime is needed). The optional system helper is a separate 0.4 MB exe that uses no measurable CPU between its 2-second checks.
 - **Where the memory goes:** most of it is GPUI's GPU renderer (Direct3D 11 and DirectComposition surfaces) and its text system. The process logic itself is small: a process snapshot is a few hundred short entries.
-- **Where the CPU goes:** the 2-second process poll (one Toolhelp snapshot plus a priority and affinity query per process) runs on a background thread. When the window is hidden it doesn't repaint.
+- **Where the CPU goes:** the 2-second process poll (one Toolhelp snapshot plus a priority and affinity query per process) runs on a background thread. While the window is open it also reads each process's CPU time and memory and the per-core load counters. When the window is hidden it skips those and doesn't repaint.
 - **Variation:** your numbers will differ with GPU driver, display scaling and process count. For comparison, an Electron app typically starts at 150–300 MB.
 
 ## Requirements
