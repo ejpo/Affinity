@@ -109,8 +109,11 @@ jobs:
           set -euo pipefail
           cargo fetch --locked
           cargo about generate about.hbs -o "$RUNNER_TEMP/licenses.txt"
-          if ! diff -q <(tr -d '\r' < assets/THIRD_PARTY_LICENSES.txt) <(tr -d '\r' < "$RUNNER_TEMP/licenses.txt") > /dev/null; then
-            diff <(tr -d '\r' < assets/THIRD_PARTY_LICENSES.txt) <(tr -d '\r' < "$RUNNER_TEMP/licenses.txt") | grep '^[<>] @@CRATES' | head -20 || true
+          # cargo-about orders license blocks that share a license id by
+          # where the crates sit on disk, so compare the blocks as a set.
+          canon() { python3 -I -c 'import sys; t = open(sys.argv[1], encoding="utf-8").read().replace("\r\n", "\n"); print("\0".join(sorted(b.strip() for b in t.split("@@END") if b.strip())))' "$1"; }
+          if ! cmp -s <(canon assets/THIRD_PARTY_LICENSES.txt) <(canon "$RUNNER_TEMP/licenses.txt"); then
+            diff <(tr -d '\r' < assets/THIRD_PARTY_LICENSES.txt | grep '^@@CRATES' | sort) <(grep '^@@CRATES' "$RUNNER_TEMP/licenses.txt" | sort) | grep '^[<>]' | head -20 || true
             echo "::error title=Third-party licenses out of date::assets/THIRD_PARTY_LICENSES.txt doesn't match the dependencies. Run: cargo about generate about.hbs -o assets/THIRD_PARTY_LICENSES.txt and commit the result."
             exit 1
           fi
@@ -164,12 +167,17 @@ jobs:
           $old = (Get-Content assets/THIRD_PARTY_LICENSES.txt -Raw) -replace "`r`n", "`n"
           $new = (Get-Content assets/THIRD_PARTY_LICENSES.new -Raw) -replace "`r`n", "`n"
           Move-Item -Force assets/THIRD_PARTY_LICENSES.new assets/THIRD_PARTY_LICENSES.txt
-          if (-not [string]::Equals($old, $new, [StringComparison]::Ordinal)) {
-            $i = 0; while ($i -lt [Math]::Min($old.Length, $new.Length) -and $old[$i] -eq $new[$i]) { $i++ }
-            $line = ($old.Substring(0, $i) -split "`n").Count
-            "Lengths: committed $($old.Length), generated $($new.Length). First difference at line ${line}:"
-            $o = ($old -split "`n"); $n = ($new -split "`n")
-            foreach ($k in [Math]::Max(0, $line - 3)..($line + 2)) { "  committed: $($o[$k])"; "  generated: $($n[$k])" }
+          # cargo-about orders license blocks that share a license id by
+          # where the crates sit on disk (the runner's checkout is on D:,
+          # its crate cache on C:), so compare the blocks as a set.
+          function Get-LicenseBlocks($text) {
+            [string[]]$blocks = ($text -split '@@END') | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+            [Array]::Sort($blocks, [StringComparer]::Ordinal)
+            $blocks -join "`0"
+          }
+          if (-not [string]::Equals((Get-LicenseBlocks $old), (Get-LicenseBlocks $new), [StringComparison]::Ordinal)) {
+            Compare-Object -CaseSensitive (($old -split "`n") -match '^@@CRATES') (($new -split "`n") -match '^@@CRATES') |
+              Select-Object -First 20 | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }
             "::error title=Third-party licenses out of date::assets/THIRD_PARTY_LICENSES.txt doesn't match the dependencies. Run: cargo about generate about.hbs -o assets/THIRD_PARTY_LICENSES.txt and commit the result."
             exit 1
           }
