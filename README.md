@@ -163,7 +163,7 @@ Each push to `main` builds again and publishes a release tagged with the version
   cargo run --release --manifest-path tools/icongen/Cargo.toml -- assets/icon.svg assets/icon.ico
   ```
 
-- **Third-party licenses:** after adding or updating dependencies, regenerate the list shown in the About panel. This needs [`cargo-about`](https://github.com/EmbarkStudios/cargo-about), installed with `cargo install cargo-about --features cli`.
+- **Third-party licenses:** after adding or updating dependencies, regenerate the list shown in the About panel and commit it. CI fails when the committed list doesn't match the dependencies. This needs [`cargo-about`](https://github.com/EmbarkStudios/cargo-about), installed with `cargo install cargo-about --features cli`.
 
   ```powershell
   cargo about generate about.hbs -o assets/THIRD_PARTY_LICENSES.txt

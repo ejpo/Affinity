@@ -93,15 +93,15 @@ Decisions (Ethan, 2026-12-19):
     - The pins ship in the app, so changing them needs a normal release,
       installed by hand if a CA change has already broken the updater.
 
-Needs Ethan:
-- [ ] **Reboot check.** After a restart and logon: no UAC prompt, Affinity
-  in the tray, and `helper.log` shows `run started` at boot and audiodg
-  applied. The code paths say so (every UAC prompt is behind a click; the
-  helper task has a boot trigger), but it hasn't been seen on a real boot.
-- [ ] **Turn the helper off once** (uninstall path), and check the task,
-  `HKLM\SOFTWARE\AffinityTool` and `Program Files\AffinityTool` are gone.
-- [ ] **Decide** whether the app needs a more distinct name than
-  "Affinity" before wider release (Serif's apps are also called Affinity).
+Checked by Ethan:
+- [x] **Reboot check.** Rules apply after a restart and logon, with no UAC
+  prompt (checked 2026-12-20).
+- [x] **Turn the helper off once** (uninstall path). The task and
+  `HKLM\SOFTWARE\AffinityTool` are gone and the helper stopped itself. With
+  the installer, `Program Files\AffinityTool` stays (it holds the installed
+  app) and the helper correctly leaves its exe there (2026-12-20).
+- [x] **Name:** it stays "Affinity". Paths, the registry key and the task
+  keep using "AffinityTool" so they don't clash with Serif's Affinity apps.
 
 ## Features to evaluate
 

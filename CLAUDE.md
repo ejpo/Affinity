@@ -21,7 +21,7 @@ cargo build --release --locked --workspace --target-dir target\static
 - Network tests are `#[ignore]`d: `cargo test --release --target-dir target\static -p affinity_tool live_check -- --ignored`. They fetch from GitHub through the pinned TLS (see Updates).
 - The release profile has `panic = "abort"` to keep the exes small. That's why `cargo test` rebuilds every dependency (with unwinding) instead of reusing the build. Keep it.
 - The building of the installer (`installer/affinity.iss`, Inno Setup 6) and the icon regeneration (`tools/icongen`, its own workspace) are in the README.
-- After changing dependencies **or the version**, regenerate the license list the About panel embeds. It names the workspace crates with their version, and CI warns when it's stale:
+- After changing dependencies **or the version**, regenerate the license list the About panel embeds. It names the workspace crates with their version, and CI fails when it's stale (the *Third-party licenses* job, within about a minute):
 
   ```powershell
   cargo about generate about.hbs -o assets/THIRD_PARTY_LICENSES.txt
