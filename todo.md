@@ -108,27 +108,19 @@ Checked by Ethan:
 
 Open:
 - [ ] **Relaunch Affinity as the user after an auto-update, not as
-  administrator.** Today the restarted Affinity runs elevated.
-  - **Why:** `run_installer` (`src/update.rs`) starts Setup through a UAC
-    prompt (`win::run_elevated_nowait`, verb `runas`), so Setup is
-    elevated from its first instant. The installer's `[Run]` entry already
-    has `runasoriginaluser`, but Inno Setup can only honour that when
-    Setup elevated itself: then it keeps the unelevated original process
-    to start programs as the user. Started elevated, the "original user"
-    is the elevated one.
-  - **Likely fix:** start the installer without `runas` and let Inno Setup
-    elevate itself (`PrivilegesRequired=admin` already makes it ask), so
-    `runasoriginaluser` works. Still one UAC prompt.
-  - **Check before changing:** the hash check locks the file only until
-    Setup starts. Self-elevating, Setup's unelevated stub unpacks its
-    elevated part to the user's temp folder first; confirm that doesn't
-    widen what a same-user process could tamper with before it runs
-    elevated, compared with today.
-  - **Alternative:** the installer doesn't start Affinity, and something
-    running as the user does (the Run-key entry at next logon, or a small
-    unelevated waiter Affinity leaves behind before it exits for the
-    update).
-  - **Test:** after an auto-update, Affinity runs unelevated (no
+  administrator.** Fixed in the installer; tick it off after the next real
+  update.
+  - **Why it happened:** `run_installer` (`src/update.rs`) starts Setup
+    through a UAC prompt, so Setup is elevated from its first instant and
+    `runasoriginaluser` has no unelevated user to go back to.
+  - **Fix:** after an update, the installer hands the restart to Explorer
+    (`{win}\explorer.exe "{app}\Affinity.exe"`), which already runs as the
+    logged-on user. It's in the new installer, so updating from v0.4.0
+    gets it too.
+  - **Not done:** letting Setup elevate itself. An unelevated copy in the
+    user's temp folder would then choose what gets elevated, after the
+    hash check.
+  - **Test:** after the next auto-update, Affinity runs unelevated (no
     Administrator badge, the About panel's privilege list as normal), and
     the helper still starts without a prompt.
 
