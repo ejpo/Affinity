@@ -51,9 +51,14 @@ Name: "{autoprograms}\Affinity"; Filename: "{app}\Affinity.exe"
 [Run]
 Filename: "{app}\Affinity.exe"; Description: "Start Affinity"; Flags: nowait postinstall skipifsilent runasoriginaluser
 ; After a one-click update from inside Affinity (silent, /UPDATE=1): start it
-; again, as the user rather than as administrator. postinstall, so it runs
-; last, after the system helper (if on) is set up again.
-Filename: "{app}\Affinity.exe"; Description: "Start Affinity"; Flags: nowait postinstall runasoriginaluser; Check: StartAfterUpdate
+; again as the user. Affinity starts this installer through a UAC prompt, so
+; Setup is elevated from the start and runasoriginaluser would start it
+; elevated too. Handing it to Explorer, which already runs as the logged-on
+; user, starts it unelevated. (Letting Setup elevate itself instead would put
+; an unelevated copy in the user's temp folder in charge of what gets
+; elevated, after the hash check.) postinstall, so it runs last, after the
+; system helper (if on) is set up again.
+Filename: "{win}\explorer.exe"; Parameters: """{app}\Affinity.exe"""; Description: "Start Affinity"; Flags: nowait postinstall; Check: StartAfterUpdate
 
 [UninstallRun]
 ; Removes the optional system helper (its task and settings), if it was on.
