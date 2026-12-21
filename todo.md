@@ -102,6 +102,35 @@ Checked by Ethan:
   app) and the helper correctly leaves its exe there (2026-12-20).
 - [x] **Name:** it stays "Affinity". Paths, the registry key and the task
   keep using "AffinityTool" so they don't clash with Serif's Affinity apps.
+- [x] **Auto-update end to end:** v0.3.0 found v0.4.0, downloaded and
+  verified it, and installed it with one UAC prompt (2026-12-20). The one
+  problem is the relaunch, below.
+
+Open:
+- [ ] **Relaunch Affinity as the user after an auto-update, not as
+  administrator.** Today the restarted Affinity runs elevated.
+  - **Why:** `run_installer` (`src/update.rs`) starts Setup through a UAC
+    prompt (`win::run_elevated_nowait`, verb `runas`), so Setup is
+    elevated from its first instant. The installer's `[Run]` entry already
+    has `runasoriginaluser`, but Inno Setup can only honour that when
+    Setup elevated itself: then it keeps the unelevated original process
+    to start programs as the user. Started elevated, the "original user"
+    is the elevated one.
+  - **Likely fix:** start the installer without `runas` and let Inno Setup
+    elevate itself (`PrivilegesRequired=admin` already makes it ask), so
+    `runasoriginaluser` works. Still one UAC prompt.
+  - **Check before changing:** the hash check locks the file only until
+    Setup starts. Self-elevating, Setup's unelevated stub unpacks its
+    elevated part to the user's temp folder first; confirm that doesn't
+    widen what a same-user process could tamper with before it runs
+    elevated, compared with today.
+  - **Alternative:** the installer doesn't start Affinity, and something
+    running as the user does (the Run-key entry at next logon, or a small
+    unelevated waiter Affinity leaves behind before it exits for the
+    update).
+  - **Test:** after an auto-update, Affinity runs unelevated (no
+    Administrator badge, the About panel's privilege list as normal), and
+    the helper still starts without a prompt.
 
 ## Features to evaluate
 
