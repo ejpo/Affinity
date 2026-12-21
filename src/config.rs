@@ -30,10 +30,61 @@ pub struct Rule {
     pub path: Option<String>,
     pub affinity: Option<u64>,
     pub priority: Option<Priority>,
+    /// Settings that replace the ones above while the program's window is in
+    /// the foreground. `None`: the same all the time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front: Option<Front>,
+    /// Only apply the rule on this power source.
+    #[serde(default, skip_serializing_if = "Power::is_always")]
+    pub power: Power,
     /// A turned-off rule is kept but not applied, and the processes it
     /// changed are restored. Older configs have no field: on.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub enabled: bool,
+}
+
+/// A rule's settings while its program is in front. A `None` part is the
+/// same as the rule's normal setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Front {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+}
+
+/// The power source a rule is limited to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Power {
+    #[default]
+    Always,
+    Battery,
+    Mains,
+}
+
+impl Power {
+    fn is_always(&self) -> bool {
+        *self == Self::Always
+    }
+
+    /// Whether a rule with this condition applies right now.
+    pub fn met(self, on_battery: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Battery => on_battery,
+            Self::Mains => !on_battery,
+        }
+    }
+
+    /// For rule summaries; `None` when there's no condition.
+    pub fn summary(self) -> Option<&'static str> {
+        match self {
+            Self::Always => None,
+            Self::Battery => Some("on battery only"),
+            Self::Mains => Some("on mains only"),
+        }
+    }
 }
 
 impl Rule {

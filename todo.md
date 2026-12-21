@@ -225,10 +225,12 @@ privileges or what it reads.
   restores the processes it changed.
 
 **Phase 3: Conditions**
-- [ ] **Foreground boost:** optional "while in front" settings that replace
+- [x] **Foreground boost:** optional "while in front" settings that replace
   a rule's normal ones while its window is in the foreground. A
   foreground-window event hook (`SetWinEventHook`) so it reacts at once.
-- [ ] **Power condition:** Always, On battery or On mains
+  They cover every process the rule matches, not only the one that owns the
+  window, so multi-process programs such as browsers are boosted whole.
+- [x] **Power condition:** Always, On battery or On mains
   (`GetSystemPowerStatus`).
 
 **Phase 4: Child processes**
