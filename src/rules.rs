@@ -2,7 +2,7 @@
 //! it has drifted from that. Pure functions, so they're tested without
 //! touching real processes; `main.rs` does the applying.
 
-use affinity_helper::same_path;
+use affinity_helper::{restore_value, same_path};
 
 use crate::config::Rule;
 use crate::proc::{Priority, format_mask};
@@ -15,12 +15,30 @@ pub struct Target {
 }
 
 impl Target {
-    /// The rule's settings on this PC: cores it doesn't have are dropped,
-    /// and a mask left with none means "don't change the cores".
-    pub fn of(rule: &Rule, system_mask: usize) -> Self {
+    /// The rule's settings on this PC, with its "while in front" ones taking
+    /// over when `in_front`. Cores this PC doesn't have are dropped, and a
+    /// mask left with none counts as not set.
+    pub fn of(rule: &Rule, in_front: bool, system_mask: usize) -> Self {
+        let here = |mask: Option<u64>| mask.map(|m| m as usize & system_mask).filter(|m| *m != 0);
+        let front = rule.front.filter(|_| in_front);
         Self {
-            affinity: rule.affinity.map(|m| m as usize & system_mask).filter(|m| *m != 0),
-            priority: rule.priority,
+            affinity: front.and_then(|f| here(f.affinity)).or_else(|| here(rule.affinity)),
+            priority: front.and_then(|f| f.priority).or(rule.priority),
+        }
+    }
+
+    /// What to apply to a process that has `old` applied so it ends up with
+    /// this target: its own settings, plus the reset of any setting only
+    /// `old` had. `original` is what the process had before any rule.
+    pub fn change_from(
+        self,
+        old: Target,
+        original: (Option<usize>, Option<Priority>),
+        system_mask: usize,
+    ) -> Target {
+        Target {
+            affinity: self.affinity.or_else(|| restore_value(old.affinity, original.0, system_mask)),
+            priority: self.priority.or_else(|| restore_value(old.priority, original.1, Priority::Normal)),
         }
     }
 }
@@ -79,10 +97,18 @@ pub fn drift(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::config::{Config, Front, Power};
 
     fn rule(exe: &str, path: Option<&str>, affinity: u64) -> Rule {
-        Rule { exe: exe.into(), path: path.map(Into::into), affinity: Some(affinity), priority: Some(Priority::High), enabled: true }
+        Rule {
+            exe: exe.into(),
+            path: path.map(Into::into),
+            affinity: Some(affinity),
+            priority: Some(Priority::High),
+            front: None,
+            power: Power::Always,
+            enabled: true,
+        }
     }
 
     #[test]
@@ -114,9 +140,60 @@ mod tests {
     #[test]
     fn targets_drop_cores_this_pc_lacks() {
         let r = rule("a.exe", None, 0x1_0000_4000);
-        assert_eq!(Target::of(&r, 0xffff).affinity, Some(0x4000));
+        assert_eq!(Target::of(&r, false, 0xffff).affinity, Some(0x4000));
         let gone = rule("a.exe", None, 0x1_0000_0000);
-        assert_eq!(Target::of(&gone, 0xffff).affinity, None, "no cores left: leave them alone");
+        assert_eq!(Target::of(&gone, false, 0xffff).affinity, None, "no cores left: leave them alone");
+    }
+
+    #[test]
+    fn front_settings_replace_only_what_they_set() {
+        let mut r = rule("a.exe", None, 0x0f);
+        r.priority = None;
+        assert_eq!(Target::of(&r, true, 0xff), Target::of(&r, false, 0xff), "no front settings: no difference");
+
+        r.front = Some(Front { affinity: None, priority: Some(Priority::High) });
+        assert_eq!(Target::of(&r, false, 0xff), Target { affinity: Some(0x0f), priority: None });
+        assert_eq!(Target::of(&r, true, 0xff), Target { affinity: Some(0x0f), priority: Some(Priority::High) });
+
+        r.front = Some(Front { affinity: Some(0xf0), priority: None });
+        assert_eq!(Target::of(&r, true, 0xff).affinity, Some(0xf0));
+        assert_eq!(Target::of(&r, true, 0x0f).affinity, Some(0x0f), "none of its cores here: the normal ones");
+    }
+
+    #[test]
+    fn leaving_the_front_resets_what_only_the_boost_set() {
+        let original = (Some(0xff), Some(Priority::BelowNormal));
+        let normal = Target { affinity: Some(0x0f), priority: None };
+        let boosted = Target { affinity: Some(0x0f), priority: Some(Priority::High) };
+        // Into the front: nothing to reset.
+        assert_eq!(boosted.change_from(normal, original, 0xff), boosted);
+        // Back: the priority the process had before the rule.
+        assert_eq!(
+            normal.change_from(boosted, original, 0xff),
+            Target { affinity: Some(0x0f), priority: Some(Priority::BelowNormal) }
+        );
+        // It already had the boost's value (an earlier session): Normal.
+        assert_eq!(normal.change_from(boosted, (None, Some(Priority::High)), 0xff).priority, Some(Priority::Normal));
+    }
+
+    #[test]
+    fn power_condition() {
+        assert!(Power::Always.met(true) && Power::Always.met(false));
+        assert!(Power::Battery.met(true) && !Power::Battery.met(false));
+        assert!(Power::Mains.met(false) && !Power::Mains.met(true));
+    }
+
+    #[test]
+    fn conditions_are_saved_only_when_set() {
+        let plain = rule("a.exe", None, 1);
+        let saved = serde_json::to_string(&plain).unwrap();
+        assert!(!saved.contains("front") && !saved.contains("power"), "{saved}");
+
+        let front = Some(Front { affinity: None, priority: Some(Priority::High) });
+        let r = Rule { front, power: Power::Battery, ..plain };
+        let saved = serde_json::to_string(&r).unwrap();
+        assert!(saved.contains(r#""front":{"priority":"High"},"power":"battery""#), "{saved}");
+        assert_eq!(serde_json::from_str::<Rule>(&saved).unwrap(), r);
     }
 
     #[test]

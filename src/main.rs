@@ -23,7 +23,7 @@ use gpui::{
 
 use affinity_helper as sys;
 use about::AboutTab;
-use config::{Config, Rule};
+use config::{Config, Front, Power, Rule};
 use proc::{ApplyError, Priority, ProcInfo, format_mask};
 use rules::{ProcKey, Target};
 use tray::{RuleLine, Tray, TrayCmd};
@@ -101,13 +101,38 @@ struct Managed {
     exe: String,
     /// The rule's key (`Rule::key`).
     rule: String,
-    /// What the rule wants, as last applied.
+    /// The rule as it was when last applied, to notice when it's edited.
+    saved: Rule,
+    /// What the rule wants, as last applied. Changes with the rule, and when
+    /// the program's window comes to the front or leaves it.
     target: Target,
+    /// When `target` was last applied. A snapshot from before that still has
+    /// the old settings, which isn't drift.
+    changed: Instant,
     /// Its settings before any rule changed it, put back when rules are
     /// turned off or the rule goes. `None` if no rule has changed it.
     original: Option<(Option<usize>, Option<Priority>)>,
     state: Hold,
     drifts: sys::drift::DriftLog,
+}
+
+impl Managed {
+    /// What to apply so the process goes from its current target to this one
+    /// (see `Target::change_from`).
+    fn change_to(&self, target: Target, system_mask: usize) -> Target {
+        match (&self.state, self.original) {
+            (Hold::Applied, Some(original)) => target.change_from(self.target, original, system_mask),
+            _ => target,
+        }
+    }
+}
+
+/// A process a rule was just applied to for the first time.
+struct NewlyApplied {
+    key: ProcKey,
+    exe: String,
+    /// For the notification: "game.exe: cores 0-3, High".
+    text: String,
 }
 
 /// Where a managed process stands. Anything but `Applied` is left alone
@@ -238,6 +263,15 @@ struct AffinityApp {
     selected: Option<(u32, String)>,
     edit_mask: usize,
     edit_priority: Option<Priority>,
+    /// Rule editor: the pickers show the "while in front" settings. The
+    /// normal ones wait in `edit_normal` meanwhile.
+    edit_in_front: bool,
+    edit_normal: (usize, Option<Priority>),
+    /// Rule editor: the "while in front" settings; `None` parts are the same
+    /// as the normal ones.
+    edit_front: (Option<usize>, Option<Priority>),
+    /// Rule editor: the rule's power condition.
+    edit_power: Power,
     /// Full exe path of the selected process, if Windows reveals it.
     selected_path: Option<String>,
     /// Whether Affinity itself may change the selected process.
@@ -249,6 +283,12 @@ struct AffinityApp {
     /// The key of the rule matching each running process, by PID, whether
     /// or not rules are on.
     matches: HashMap<u32, String>,
+    /// The key of the rule whose program is in the foreground, if any.
+    front_rule: Option<String>,
+    /// The PC runs on battery, as of the last pass.
+    on_battery: bool,
+    /// When the latest process snapshot was started.
+    poll_started: Instant,
     /// Full paths of processes a path rule might match, looked up once.
     paths: HashMap<ProcKey, Option<String>>,
     /// "Apply & remember" saves a rule for the selected process's full path
@@ -374,6 +414,21 @@ impl AffinityApp {
         })
         .detach();
 
+        // "While in front" settings follow the foreground window at once;
+        // without the hook, the 2-second pass still catches up.
+        let (tx, rx) = async_channel::bounded::<()>(1);
+        if !win::watch_foreground(tx) {
+            sys::log::write("no foreground window events; checking every 2 seconds instead");
+        }
+        cx.spawn(async move |this, cx| {
+            while rx.recv().await.is_ok() {
+                if this.update(cx, |this, cx| this.foreground_changed(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let mut this = Self {
             focus: cx.focus_handle(),
             procs: Vec::new(),
@@ -384,11 +439,18 @@ impl AffinityApp {
             selected: None,
             edit_mask: system_mask,
             edit_priority: None,
+            edit_in_front: false,
+            edit_normal: (system_mask, None),
+            edit_front: (None, None),
+            edit_power: Power::Always,
             selected_path: None,
             selected_writable: true,
             config,
             managed: HashMap::new(),
             matches: HashMap::new(),
+            front_rule: None,
+            on_battery: false,
+            poll_started: Instant::now(),
             paths: HashMap::new(),
             match_path: false,
             editing: None,
@@ -449,7 +511,11 @@ impl AffinityApp {
             let mut cores = load::CoreLoad::open();
             loop {
                 cx.background_executor().timer(REFRESH).await;
-                let Ok(shown) = this.update(cx, |this, _| this.window_shown()) else { break };
+                let started = this.update(cx, |this, _| {
+                    this.poll_started = Instant::now();
+                    this.window_shown()
+                });
+                let Ok(shown) = started else { break };
                 let (procs, loads, back) = cx
                     .background_executor()
                     .spawn(async move {
@@ -490,16 +556,15 @@ impl AffinityApp {
 
         // Not on the first pass: rules applied to what was already running
         // at startup (or when rules are turned back on) aren't news.
+        // Nor is a rule that starts applying to a program that was already
+        // running, such as one for battery power when the PC is unplugged.
         let announce = !self.procs.is_empty();
-        let mut applied_now: Vec<(String, String)> = Vec::new();
+        let known: HashSet<ProcKey> = self.procs.iter().map(key_of).collect();
         let mut procs = procs;
-        self.matches.clear();
-        for p in procs.iter_mut() {
-            self.enforce(p, &mut applied_now);
-        }
+        let applied_now = self.enforce_on(&mut procs);
         if announce {
-            for (exe, text) in applied_now {
-                self.notify_rule(&exe, text);
+            for a in applied_now.into_iter().filter(|a| !known.contains(&a.key)) {
+                self.notify_rule(&a.exe, a.text);
             }
         }
         self.notify_system_rules();
@@ -547,26 +612,86 @@ impl AffinityApp {
         cx.notify();
     }
 
-    /// Bring one process in line with its rule: apply it to a new process,
-    /// apply it again if the rule changed or something else changed the
-    /// process, or put the process back once no rule matches.
-    fn enforce(&mut self, p: &mut ProcInfo, applied_now: &mut Vec<(String, String)>) {
-        let key = key_of(p);
-        let path = if rules::wants_path(&self.config.rules, &p.name) {
-            self.paths.entry(key).or_insert_with(|| proc::image_path(p.pid)).clone()
-        } else {
-            None
-        };
-        let rule = rules::find(&self.config.rules, &p.name, path.as_deref()).cloned();
-        if let Some(r) = &rule {
-            self.matches.insert(p.pid, r.key());
+    /// Match every process to its rule, look at what the rules' conditions
+    /// depend on (the foreground window, the power source), and bring each
+    /// process in line. Returns the processes a rule was newly applied to.
+    fn enforce_on(&mut self, procs: &mut [ProcInfo]) -> Vec<NewlyApplied> {
+        self.matches.clear();
+        for p in procs.iter() {
+            let path = if rules::wants_path(&self.config.rules, &p.name) {
+                self.paths.entry(key_of(p)).or_insert_with(|| proc::image_path(p.pid)).clone()
+            } else {
+                None
+            };
+            if let Some(r) = rules::find(&self.config.rules, &p.name, path.as_deref()) {
+                self.matches.insert(p.pid, r.key());
+            }
         }
+        self.on_battery = win::on_battery();
+        self.front_rule = self.foreground_rule();
+        let mut applied = Vec::new();
+        for p in procs.iter_mut() {
+            self.enforce(p, &mut applied);
+        }
+        applied
+    }
+
+    /// The key of the rule matching the program in the foreground.
+    fn foreground_rule(&self) -> Option<String> {
+        win::foreground_pid().and_then(|pid| self.matches.get(&pid).cloned())
+    }
+
+    /// Another window came to the front: switch the rules of the program
+    /// that left the front and the one that came to it, without waiting for
+    /// the next pass.
+    fn foreground_changed(&mut self, cx: &mut Context<Self>) {
+        let has_front = |r: &Rule| r.enabled && r.front.is_some();
+        if !self.config.rules_enabled || !self.config.rules.iter().any(has_front) {
+            return;
+        }
+        let now = self.foreground_rule();
+        if now == self.front_rule {
+            return;
+        }
+        let before = std::mem::replace(&mut self.front_rule, now.clone());
+        let switched: Vec<String> =
+            [before, now].into_iter().flatten().filter(|k| self.config.rule(k).is_some_and(has_front)).collect();
+        if switched.is_empty() {
+            return;
+        }
+        let mut procs = std::mem::take(&mut self.procs);
+        let mut applied = Vec::new();
+        for p in procs.iter_mut() {
+            if self.matches.get(&p.pid).is_some_and(|k| switched.contains(k)) {
+                self.enforce(p, &mut applied);
+            }
+        }
+        self.procs = procs;
+        if self.window_shown() {
+            cx.notify();
+        }
+    }
+
+    /// Bring one process in line with its rule: apply it to a new process,
+    /// apply it again if the rule changed, its window came to or left the
+    /// front, or something else changed the process, or put the process back
+    /// once no rule applies.
+    fn enforce(&mut self, p: &mut ProcInfo, applied_now: &mut Vec<NewlyApplied>) {
         if !self.config.rules_enabled {
             return;
         }
+        let key = key_of(p);
         // A turned-off rule still matches (so a name rule doesn't take over
-        // from a turned-off path rule) but applies nothing.
-        let Some(rule) = rule.filter(|r| r.enabled) else {
+        // from a turned-off path rule) but applies nothing. The same goes
+        // for a rule waiting for its power source.
+        let rule = self.matches.get(&p.pid).and_then(|k| self.config.rule(k)).filter(|r| r.enabled).cloned();
+        let waiting = rule.as_ref().is_some_and(|r| !r.power.met(self.on_battery));
+        let Some(rule) = rule.filter(|_| !waiting) else {
+            // While waiting, remember which processes the rule leaves alone
+            // (changed by hand, or refused), so it still does afterwards.
+            if waiting && self.managed.get(&key).is_some_and(|m| !matches!(m.state, Hold::Applied)) {
+                return;
+            }
             if let Some(m) = self.managed.remove(&key) {
                 if let Some((affinity, priority)) = restore(p.pid, &m, self.system_mask) {
                     p.affinity = affinity.or(p.affinity);
@@ -575,12 +700,37 @@ impl AffinityApp {
             }
             return;
         };
-        let target = Target::of(&rule, self.system_mask);
         let rule_key = rule.key();
+        let in_front = self.front_rule.as_ref() == Some(&rule_key);
+        let target = Target::of(&rule, in_front, self.system_mask);
 
-        // Same rule as last pass: only put it back if something changed it.
-        if let Some(m) = self.managed.get_mut(&key).filter(|m| m.rule == rule_key && m.target == target) {
+        // Same rule as last pass: only switch it between its normal and its
+        // "while in front" settings, or put it back if something changed it.
+        if let Some(m) = self.managed.get_mut(&key).filter(|m| m.saved == rule) {
             if !matches!(m.state, Hold::Applied) {
+                return;
+            }
+            if m.target != target {
+                let change = m.change_to(target, self.system_mask);
+                match proc::apply(p.pid, change.affinity, change.priority) {
+                    Ok(()) => {
+                        p.affinity = change.affinity.or(p.affinity);
+                        p.priority = change.priority.or(p.priority);
+                        m.target = target;
+                        m.changed = Instant::now();
+                    }
+                    Err(e) => {
+                        let place = if in_front { "in front" } else { "no longer in front" };
+                        sys::log::write(&format!("rule failed: {} (pid {}), {place}: {e}", p.name, p.pid));
+                        m.state = Hold::Failed(e);
+                    }
+                }
+                return;
+            }
+            if m.changed > self.poll_started {
+                // The snapshot may predate the last switch.
+                p.affinity = target.affinity.or(p.affinity);
+                p.priority = target.priority.or(p.priority);
                 return;
             }
             let Some(how) = rules::drift(target, p.affinity, p.priority, self.elevated, self.system_mask) else { return };
@@ -607,17 +757,19 @@ impl AffinityApp {
         // A new process, or its rule changed. Keep what it had before any
         // rule touched it. A failure is recorded too, so a protected process
         // isn't retried every pass.
+        // A setting the rule no longer has goes back to that too.
         let earlier = self.managed.get(&key).map(|m| m.original);
+        let change = self.managed.get(&key).map_or(target, |m| m.change_to(target, self.system_mask));
         let what = describe(target.affinity, target.priority, self.system_mask);
-        let (state, original) = match proc::apply(p.pid, target.affinity, target.priority) {
+        let (state, original) = match proc::apply(p.pid, change.affinity, change.priority) {
             Ok(()) => {
                 sys::log::write(&format!("rule applied: {} (pid {}): {what}", p.name, p.pid));
                 if earlier.is_none() {
-                    applied_now.push((p.name.clone(), format!("{}: {what}", p.name)));
+                    applied_now.push(NewlyApplied { key, exe: p.name.clone(), text: format!("{}: {what}", p.name) });
                 }
                 let original = earlier.flatten().unwrap_or((p.affinity, p.priority));
-                p.affinity = target.affinity.or(p.affinity);
-                p.priority = target.priority.or(p.priority);
+                p.affinity = change.affinity.or(p.affinity);
+                p.priority = change.priority.or(p.priority);
                 (Hold::Applied, Some(original))
             }
             Err(e) => {
@@ -627,7 +779,16 @@ impl AffinityApp {
         };
         self.managed.insert(
             key,
-            Managed { exe: p.name.clone(), rule: rule_key, target, original, state, drifts: Default::default() },
+            Managed {
+                exe: p.name.clone(),
+                rule: rule_key,
+                saved: rule,
+                target,
+                changed: Instant::now(),
+                original,
+                state,
+                drifts: Default::default(),
+            },
         );
     }
 
@@ -687,6 +848,7 @@ impl AffinityApp {
                 if let Some(p) = r.priority {
                     parts.push(p.label().to_string());
                 }
+                parts.extend(conditions(r, self.system_mask));
                 if !r.enabled {
                     parts.push("disabled".into());
                 }
@@ -1268,6 +1430,7 @@ impl AffinityApp {
         let Some(p) = self.procs.get(ix) else { return };
         self.selected = Some((p.pid, p.name.clone()));
         self.editing = None;
+        self.edit_in_front = false;
         let rule = self.matches.get(&p.pid).and_then(|k| self.config.rule(k));
         self.match_path = rule.is_some_and(|r| r.path.is_some());
         self.edit_mask = p
@@ -1300,12 +1463,16 @@ impl AffinityApp {
         }
         let Some(before) = self.procs.iter().find(|p| p.pid == pid).cloned() else { return };
         let key = key_of(&before);
-        let result = proc::apply(pid, Some(self.edit_mask), self.edit_priority);
+        let want = Target { affinity: Some(self.edit_mask), priority: self.edit_priority };
+        // Saving a rule without a priority undoes the one its old version set.
+        let change =
+            self.managed.get(&key).filter(|_| remember).map_or(want, |m| m.change_to(want, self.system_mask));
+        let result = proc::apply(pid, change.affinity, change.priority);
         match &result {
             Ok(()) => {
                 if let Some(p) = self.procs.iter_mut().find(|p| p.pid == pid) {
-                    p.affinity = Some(self.edit_mask);
-                    p.priority = self.edit_priority.or(p.priority);
+                    p.affinity = change.affinity.or(p.affinity);
+                    p.priority = change.priority.or(p.priority);
                 }
                 sys::log::write(&format!(
                     "applied by hand: {name} (pid {pid}): {}",
@@ -1329,7 +1496,20 @@ impl AffinityApp {
         }
 
         let path = if self.match_path { self.selected_path.clone() } else { None };
-        let rule = Rule { exe: name.clone(), path, affinity: Some(self.edit_mask as u64), priority: self.edit_priority, enabled: true };
+        let mut rule = Rule {
+            exe: name.clone(),
+            path,
+            affinity: Some(self.edit_mask as u64),
+            priority: self.edit_priority,
+            front: None,
+            power: Power::Always,
+            enabled: true,
+        };
+        // Conditions are set in the rule editor; saving over a rule from
+        // here keeps the ones it has.
+        if let Some(old) = self.config.rule(&rule.key()) {
+            (rule.front, rule.power) = (old.front, old.power);
+        }
         if self.config.rules_enabled {
             // Turning rules off later restores what it had before any rule.
             let earlier = self.managed.get(&key).and_then(|m| m.original);
@@ -1337,19 +1517,33 @@ impl AffinityApp {
                 Ok(()) => (Hold::Applied, Some(earlier.unwrap_or((before.affinity, before.priority)))),
                 Err(e) => (Hold::Failed(e.clone()), earlier),
             };
-            let target = Target::of(&rule, self.system_mask);
+            // Affinity's own window is in front, so these are the normal settings.
+            let target = Target::of(&rule, false, self.system_mask);
             self.managed.insert(
                 key,
-                Managed { exe: name.clone(), rule: rule.key(), target, original, state, drifts: Default::default() },
+                Managed {
+                    exe: name.clone(),
+                    rule: rule.key(),
+                    saved: rule.clone(),
+                    target,
+                    changed: Instant::now(),
+                    original,
+                    state,
+                    drifts: Default::default(),
+                },
             );
         }
         self.matches.insert(pid, rule.key());
         let label = rule.label().to_string();
+        let waiting = rule.power.summary().filter(|_| !rule.power.met(self.on_battery));
         self.config.upsert(rule);
         match self.config.save() {
             Ok(()) if result.is_ok() => {
                 sys::log::write(&format!("rule saved for {label}"));
-                self.set_status(format!("Applied and saved rule for {label}"), false)
+                match waiting {
+                    Some(when) => self.set_status(format!("Saved rule for {label}. It applies {when}."), false),
+                    None => self.set_status(format!("Applied and saved rule for {label}"), false),
+                }
             }
             Ok(()) => {}
             Err(e) => self.set_status(format!("Couldn't save rule: {e}"), true),
@@ -1367,6 +1561,10 @@ impl AffinityApp {
             .filter(|m| *m != 0)
             .unwrap_or(self.system_mask);
         self.edit_priority = rule.priority;
+        let front = rule.front.unwrap_or(Front { affinity: None, priority: None });
+        self.edit_front = (front.affinity.map(|m| m as usize & self.system_mask).filter(|m| *m != 0), front.priority);
+        self.edit_power = rule.power;
+        self.edit_in_front = false;
         // Opened from a process's details (or its right-click menu): go back
         // to it afterwards.
         self.edit_return = self.selected.as_ref().map(|s| s.0).filter(|pid| self.matches.get(pid) == Some(&key));
@@ -1376,10 +1574,30 @@ impl AffinityApp {
         cx.notify();
     }
 
+    /// Switch the rule editor's pickers between the rule's normal settings
+    /// and its "while in front" ones.
+    fn show_front_settings(&mut self, front: bool) {
+        if front == self.edit_in_front {
+            return;
+        }
+        self.edit_in_front = front;
+        if front {
+            self.edit_normal = (self.edit_mask, self.edit_priority);
+            self.edit_mask = self.edit_front.0.unwrap_or(self.edit_mask);
+            self.edit_priority = self.edit_front.1;
+        } else {
+            // The same cores as normal aren't a setting of their own: they
+            // follow the normal ones.
+            self.edit_front = (Some(self.edit_mask).filter(|m| *m != self.edit_normal.0), self.edit_priority);
+            (self.edit_mask, self.edit_priority) = self.edit_normal;
+        }
+    }
+
     /// Closes the rule editor and shows the details of the process it was
     /// opened from, or else a running process the rule matches, if any.
     fn stop_editing(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.editing.take() else { return };
+        self.edit_in_front = false;
         let running = |pid: &u32| self.procs.iter().position(|p| p.pid == *pid);
         let ix = self
             .edit_return
@@ -1399,13 +1617,20 @@ impl AffinityApp {
     /// rather than on the next pass.
     fn save_rule(&mut self, cx: &mut Context<Self>) {
         let Some(mut rule) = self.editing.as_ref().and_then(|k| self.config.rule(k)).cloned() else { return };
-        if self.edit_mask == 0 {
+        self.show_front_settings(false);
+        let (front_mask, front_priority) = self.edit_front;
+        if self.edit_mask == 0 || front_mask == Some(0) {
+            // Show the grid that's empty.
+            self.show_front_settings(self.edit_mask != 0);
             self.set_status("Pick at least one CPU core", true);
             cx.notify();
             return;
         }
         rule.affinity = Some(self.edit_mask as u64);
         rule.priority = self.edit_priority;
+        let front = Front { affinity: front_mask.filter(|m| *m != self.edit_mask).map(|m| m as u64), priority: front_priority };
+        rule.front = Some(front).filter(|f| f.affinity.is_some() || f.priority.is_some());
+        rule.power = self.edit_power;
         let label = rule.label().to_string();
         self.config.upsert(rule);
         let saved = self.config.save();
@@ -1427,10 +1652,7 @@ impl AffinityApp {
     /// instead of waiting for the next pass.
     fn enforce_all(&mut self) {
         let mut procs = std::mem::take(&mut self.procs);
-        let mut applied = Vec::new();
-        for p in procs.iter_mut() {
-            self.enforce(p, &mut applied);
-        }
+        self.enforce_on(&mut procs);
         self.procs = procs;
     }
 
@@ -1962,8 +2184,22 @@ impl AffinityApp {
                         let p = &this.procs[ix];
                         let is_sel = selected_pid == Some(p.pid);
                         let rule_key = this.matches.get(&p.pid).cloned();
-                        // Some(on/off) when a saved rule matches.
-                        let has_rule = rule_key.as_deref().and_then(|k| this.config.rule(k)).map(|r| r.enabled);
+                        // The pill for a saved rule that matches: whether it
+                        // applies right now, and why not or how.
+                        let rule_pill = rule_key.as_deref().and_then(|k| this.config.rule(k)).map(|r| {
+                            let waiting = r.power.summary().filter(|_| !r.power.met(this.on_battery));
+                            // Not for a process the rule leaves alone, e.g.
+                            // after a change by hand.
+                            let in_front = r.front.is_some()
+                                && this.front_rule == rule_key
+                                && this.managed.get(&key_of(p)).is_some_and(|m| matches!(m.state, Hold::Applied));
+                            match waiting {
+                                _ if !r.enabled => (false, "rule · disabled".to_string()),
+                                Some(when) => (false, format!("rule · {when}")),
+                                None if in_front => (true, "rule · in front".into()),
+                                None => (true, "rule".into()),
+                            }
+                        });
                         // A system rule for this exe name, and how it stands:
                         // applied, waiting or failed, or disabled.
                         let system_rule = this
@@ -2014,7 +2250,7 @@ impl AffinityApp {
                                         .gap_2()
                                         .overflow_hidden()
                                         .child(div().truncate().child(p.name.clone()))
-                                        .when_some(has_rule, |d, on| {
+                                        .when_some(rule_pill, |d, (on, label)| {
                                             let (bg, fg) = if on { (0x24406e, 0xa9c8ff) } else { (SURFACE, MUTED) };
                                             d.child(
                                                 div()
@@ -2023,7 +2259,7 @@ impl AffinityApp {
                                                     .rounded_sm()
                                                     .bg(rgb(bg))
                                                     .text_color(rgb(fg))
-                                                    .child(if on { "rule" } else { "rule · disabled" }),
+                                                    .child(label),
                                             )
                                         })
                                         .when_some(system_rule, |d, ((bg, fg), label)| {
@@ -2272,6 +2508,13 @@ impl AffinityApp {
             .flex()
             .flex_wrap()
             .gap_1()
+            .when(self.edit_in_front, |d| {
+                let normal = self.edit_normal.0;
+                d.child(chip("p-same", "Same as normal", self.edit_mask == normal, cx.listener(move |this, _, _, cx| {
+                    this.edit_mask = normal;
+                    cx.notify();
+                })))
+            })
             .child(chip("p-all", "All", self.edit_mask == self.system_mask, cx.listener(|this, _, _, cx| {
                 this.edit_mask = this.system_mask;
                 cx.notify();
@@ -2299,7 +2542,8 @@ impl AffinityApp {
                 cx.notify();
             })));
 
-        let keep = chip("prio-keep", "Don't change", self.edit_priority.is_none(), cx.listener(|this, _, _, cx| {
+        let keep_label = if self.edit_in_front { "Same as normal" } else { "Don't change" };
+        let keep = chip("prio-keep", keep_label, self.edit_priority.is_none(), cx.listener(|this, _, _, cx| {
             this.edit_priority = None;
             cx.notify();
         }));
@@ -2343,6 +2587,43 @@ impl AffinityApp {
             Some(p) => format!("Only {p}"),
             None => format!("Any process named {}", rule.exe),
         };
+        let tab = |id: &'static str, label: &'static str, front: bool, cx: &mut Context<Self>| {
+            chip(id, label, self.edit_in_front == front, cx.listener(move |this, _, _, cx| {
+                this.show_front_settings(front);
+                cx.notify();
+            }))
+        };
+        let settings_for = section(
+            "Settings".into(),
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(tab("edit-normal", "Normally", false, cx))
+                        .child(tab("edit-front", "While in front", true, cx)),
+                )
+                .when(self.edit_in_front, |d| {
+                    d.child(div().text_xs().text_color(rgb(MUTED)).child(
+                        "Used while one of the program's windows is the active one. Whatever is the same as normal follows the normal settings.",
+                    ))
+                }),
+        );
+        let power = section(
+            "Applies".into(),
+            div().flex().flex_wrap().gap_1().children(
+                [("power-always", "Always", Power::Always), ("power-battery", "On battery", Power::Battery), ("power-mains", "On mains", Power::Mains)]
+                    .map(|(id, label, p)| {
+                        chip(id, label, self.edit_power == p, cx.listener(move |this, _, _, cx| {
+                            this.edit_power = p;
+                            cx.notify();
+                        }))
+                    }),
+            ),
+        );
         panel
             .child(
                 div()
@@ -2354,8 +2635,10 @@ impl AffinityApp {
                     .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(scope))
                     .child(div().text_xs().text_color(rgb(MUTED)).child(format!("{running} running now"))),
             )
+            .child(settings_for)
             .child(affinity)
             .child(priority)
+            .child(power)
             .child(
                 div()
                     .flex()
@@ -2409,8 +2692,10 @@ impl AffinityApp {
         let mut col = div().flex().flex_col().gap_2();
         if let Some(rule) = &saved {
             let state = if rule.enabled { "" } else { " · disabled" };
+            let conditions = conditions(rule, self.system_mask);
             col = col
                 .child(heading(format!("SAVED RULE{state} · {}", rule.label())))
+                .when(!conditions.is_empty(), |d| d.child(heading(capitalize(&conditions.join(" · ")))))
                 .child(self.saved_rule_buttons(rule, true, cx));
         }
         if let Some(rule) = system {
@@ -2752,6 +3037,7 @@ impl AffinityApp {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · ");
+                let conditions = conditions(r, self.system_mask);
                 let problem = if self.rule_needs_helper(&key) {
                     Some("Can't change it directly: make it a system rule".to_string())
                 } else {
@@ -2795,6 +3081,10 @@ impl AffinityApp {
                             } else {
                                 format!("Disabled · {summary}")
                             }))
+                            .when(!conditions.is_empty(), |d| {
+                                let text = capitalize(&conditions.join(" · "));
+                                d.child(div().text_xs().text_color(rgb(MUTED)).truncate().child(text))
+                            })
                             .when_some(problem, |d, text| {
                                 d.child(div().text_xs().text_color(rgb(ERROR)).truncate().child(text))
                             }),
@@ -3034,6 +3324,20 @@ fn describe(mask: Option<usize>, priority: Option<Priority>, system: usize) -> S
         parts.push(p.label().to_string());
     }
     if parts.is_empty() { "no change".into() } else { parts.join(", ") }
+}
+
+/// A rule's conditions, for its summaries: "in front: cores 0-7, High",
+/// "on battery only".
+fn conditions(rule: &Rule, system: usize) -> Vec<String> {
+    let front = rule.front.map(|f| {
+        format!("in front: {}", describe(f.affinity.map(|m| m as usize & system), f.priority, system))
+    });
+    front.into_iter().chain(rule.power.summary().map(str::to_string)).collect()
+}
+
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 /// System rules have no Realtime (see `affinity_helper::Priority`).

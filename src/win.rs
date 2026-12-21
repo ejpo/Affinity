@@ -2,6 +2,7 @@
 //! single-instance guard, and elevation (administrator) support.
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -19,12 +20,15 @@ use windows::Win32::Security::{
     TokenPrivileges, TokenUser,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, SetEvent, WaitForSingleObject,
 };
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, IsIconic, IsWindowVisible, SW_HIDE, SW_SHOW, ShowWindow,
+    ASFW_ANY, AllowSetForegroundWindow, EVENT_SYSTEM_FOREGROUND, FindWindowExW, GetClassNameW, GetForegroundWindow,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_HIDE, SW_SHOW, ShowWindow, WINEVENT_OUTOFCONTEXT,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -279,6 +283,66 @@ pub fn run_elevated_nowait(exe: &Path, args: &[String]) -> Result<bool, String> 
         Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(false),
         Err(e) => Err(e.message()),
     }
+}
+
+/// Running on battery. A PC without one, or an unknown state, counts as mains.
+pub fn on_battery() -> bool {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // ACLineStatus: 0 offline, 1 online, 255 unknown.
+    unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.ACLineStatus == 0
+}
+
+/// The process whose window is in the foreground.
+pub fn foreground_pid() -> Option<u32> {
+    unsafe {
+        let mut window = GetForegroundWindow();
+        if window.is_invalid() {
+            return None;
+        }
+        // Store apps sit in a frame owned by ApplicationFrameHost.exe; the
+        // app's own window is inside it.
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(window, &mut class) as usize;
+        if String::from_utf16_lossy(&class[..len]) == "ApplicationFrameWindow" {
+            if let Ok(inner) = FindWindowExW(Some(window), None, w!("Windows.UI.Core.CoreWindow"), None) {
+                window = inner;
+            }
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        (pid != 0).then_some(pid)
+    }
+}
+
+static FOREGROUND_CHANGED: OnceLock<async_channel::Sender<()>> = OnceLock::new();
+
+unsafe extern "system" fn on_foreground_event(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if let Some(tx) = FOREGROUND_CHANGED.get() {
+        // Full means a change is already waiting to be handled.
+        let _ = tx.try_send(());
+    }
+}
+
+/// Send on `tx` each time another window comes to the front, for as long as
+/// Affinity runs. Call it once, on a thread with a message loop. The hook is
+/// out-of-context: Windows only posts events to Affinity, and none of its
+/// code is loaded into other programs.
+pub fn watch_foreground(tx: async_channel::Sender<()>) -> bool {
+    if FOREGROUND_CHANGED.set(tx).is_err() {
+        return false;
+    }
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(on_foreground_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    !hook.is_invalid()
 }
 
 /// Open an https link in the default browser.
