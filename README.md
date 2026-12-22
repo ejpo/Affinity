@@ -38,6 +38,11 @@
   - Children keep the rule after the program that started them closes. They show a "rule · via launcher.exe" pill, and count as one program with it for *While in front*. They aren't announced as notifications.
   - Affinity has to see the parent running at one of its 2-second checks, so a child whose parent starts and exits in between is missed.
   - Even without this, Windows starts every process with the cores of the program that started it. The setting keeps them in force and adds the rule's priority and conditions.
+- **Profiles:** named sets of rules with a switch of their own, such as "Gaming" or "Recording". Press **+ New profile** under *Saved rules*. Your existing rules are the *Default* profile, which is always on.
+  - **Auto, On or Off:** with *Auto*, a profile is on while one of the programs you pick for it is running, by name (*Pick from the list*) or by full path (*Browse…*). It turns off about 10 seconds after the last one closes, so a launcher restarting its game doesn't switch it off and on. Processes then go back to what the remaining rules say, or to what they had before.
+  - **Which one wins:** the list is in order of strength; drag a profile to move it. If several profiles that are on have a rule for the same program, the highest one's applies. Lower profiles still cover everything else. A rule that's disabled, or waiting for its power source, leaves the program to the profiles below it.
+  - **Adding rules:** choose the profile under **Remember in profile** before **Apply & remember**, or move a saved rule with **Profile** in its editor. Rules from a profile show its name in their pill.
+  - Profiles hold saved rules only. System rules always apply.
 - **Removing or disabling a rule** puts back the processes it changed, as turning rules off does. Each setting the rule set goes back to what the process had before; if it already had the rule's value then (usually left over from an earlier Affinity session), it's reset to all cores and Normal priority instead. A disabled rule is kept but not applied. Disabled rules show dimmed, with a grey "rule · disabled" pill on matching processes, and still take precedence (a disabled path rule doesn't hand its processes to a name rule).
 - **Managing rules:** right-click a process, a saved rule or a system rule for **Edit rule**, **Disable rule** (or **Enable rule**) and **Remove rule**. The details pane has the same buttons for the selected process's rules, and the rule editor has Disable and Remove next to Save.
 - **Apply rules** is a master on/off switch. Turning it off **restores the original affinity and priority** of every process a rule changed, and turning it back on re-applies the rules.
@@ -50,6 +55,7 @@
   - **Open Affinity**
   - **Apply saved rules:** the on/off switch
   - **Saved rules:** every rule with its cores, priority and how many matching processes are running. Click one to open the window filtered to that program.
+  - **Profiles:** each profile, whether it's on, and its Automatic / On / Off switch
   - **Notify when rules apply**
   - **Check for updates daily**
   - **Start with Windows**
@@ -194,6 +200,8 @@ Each push to `main` builds again and publishes a release tagged with the version
 | `src/main.rs` | App state, rule enforcement, the main window UI, text input, ☰ menu |
 | `src/proc.rs` | Win32 process layer: enumerate processes, read and set affinity and priority |
 | `src/family.rs` | Which process started which, for rules that cover child processes |
+| `src/profiles.rs` | Which profiles are on, and their order |
+| `src/profile_ui.rs` | Profiles in the window: the list, drag and drop, the page to edit one |
 | `src/config.rs` | Saved rules (`config.json`) and the Start with Windows setting |
 | `src/tray.rs` | Tray icon and its context menu |
 | `src/win.rs` | Hide and show the window, single-instance guard, foreground window and power source, privileges, running the helper through UAC |

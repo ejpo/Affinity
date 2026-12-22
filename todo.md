@@ -232,12 +232,12 @@ privileges or what it reads.
   children keep the rule after the parent exits.
 
 **Phase 5: Profiles**
-- [ ] Profiles with their own rules, optional trigger processes (exe name
+- [x] Profiles with their own rules, optional trigger processes (exe name
   or path), and a tray state of Auto / On / Off. Existing rules become the
   lowest-precedence "Default" profile.
-- [ ] Drag-and-drop list for precedence (GPUI `on_drag`/`on_drop`); the
+- [x] Drag-and-drop list for precedence (GPUI `on_drag`/`on_drop`); the
   weight is the position.
-- [ ] About 10 seconds before an automatic profile turns off, so a
+- [x] About 10 seconds before an automatic profile turns off, so a
   launcher restarting its game doesn't flip it.
 
 **Phase 6: Import and export**

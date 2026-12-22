@@ -106,6 +106,79 @@ impl Rule {
     }
 }
 
+/// The profile that `Config::rules` belongs to: always on, and weaker than
+/// every other.
+pub const DEFAULT_PROFILE: u32 = 0;
+
+/// A named set of rules, with its own switch. While it's on, its rules win
+/// over those of the profiles below it for the programs it has rules for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    /// Unique, never `DEFAULT_PROFILE`; stays the same when it's renamed.
+    pub id: u32,
+    pub name: String,
+    #[serde(default)]
+    pub mode: Mode,
+    /// Programs that turn an automatic profile on while one of them runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<Trigger>,
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+}
+
+impl Profile {
+    pub fn label(&self) -> &str {
+        let name = self.name.trim();
+        if name.is_empty() { "Unnamed profile" } else { name }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// On while one of its trigger programs runs.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+/// A program an automatic profile looks for, by exe name or full path.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Trigger {
+    pub exe: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl Trigger {
+    pub fn matches(&self, exe: &str, path: Option<&str>) -> bool {
+        match &self.path {
+            Some(want) => path.is_some_and(|p| affinity_helper::same_path(want, p)),
+            None => self.exe.eq_ignore_ascii_case(exe),
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        self.path.as_deref().unwrap_or(&self.exe)
+    }
+}
+
+/// Identifies a rule across profiles: `Rule::key`, after the profile's id
+/// for any but the Default profile.
+pub fn rule_key(profile: u32, rule: &Rule) -> String {
+    match profile {
+        DEFAULT_PROFILE => rule.key(),
+        id => format!("{id}/{}", rule.key()),
+    }
+}
+
+/// The profile and the `Rule::key` in a key from `rule_key`.
+pub fn split_key(key: &str) -> (u32, &str) {
+    // `Rule::key` starts with "exe:" or "path:", never with digits and "/".
+    key.split_once('/').and_then(|(id, rest)| Some((id.parse().ok()?, rest))).unwrap_or((DEFAULT_PROFILE, key))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Config {
     /// Master switch for applying saved rules (toggled from the tray).
@@ -121,7 +194,11 @@ pub struct Config {
     /// When the last update check ran, in seconds since 1970.
     #[serde(default)]
     pub last_update_check: u64,
+    /// The Default profile's rules.
     pub rules: Vec<Rule>,
+    /// The other profiles, strongest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<Profile>,
 }
 
 fn yes() -> bool {
@@ -138,7 +215,14 @@ fn is_false(b: &bool) -> bool {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { rules_enabled: true, notify_rules: false, update_check: None, last_update_check: 0, rules: Vec::new() }
+        Self {
+            rules_enabled: true,
+            notify_rules: false,
+            update_check: None,
+            last_update_check: 0,
+            rules: Vec::new(),
+            profiles: Vec::new(),
+        }
     }
 }
 
@@ -148,10 +232,27 @@ fn config_path() -> Option<PathBuf> {
 
 impl Config {
     pub fn load() -> Self {
-        config_path()
+        let mut config: Self = config_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        config.fix_profile_ids();
+        config
+    }
+
+    /// Gives profiles with a missing or repeated id (a config edited by
+    /// hand) one of their own.
+    fn fix_profile_ids(&mut self) {
+        for i in 0..self.profiles.len() {
+            let id = self.profiles[i].id;
+            if id == DEFAULT_PROFILE || self.profiles[..i].iter().any(|p| p.id == id) {
+                self.profiles[i].id = self.free_profile_id();
+            }
+        }
+    }
+
+    pub fn free_profile_id(&self) -> u32 {
+        (1..).find(|id| self.profiles.iter().all(|p| p.id != *id)).unwrap_or(u32::MAX)
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -163,18 +264,58 @@ impl Config {
         std::fs::write(path, json).map_err(|e| e.to_string())
     }
 
-    pub fn rule(&self, key: &str) -> Option<&Rule> {
-        self.rules.iter().find(|r| r.key() == key)
+    /// Any profile but Default, which isn't a `Profile`.
+    pub fn profile(&self, id: u32) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.id == id)
     }
 
-    /// Add a rule, or replace the one with the same key.
-    pub fn upsert(&mut self, rule: Rule) {
-        let key = rule.key();
-        match self.rules.iter_mut().find(|r| r.key() == key) {
-            Some(existing) => *existing = rule,
-            None => self.rules.push(rule),
+    pub fn profile_mut(&mut self, id: u32) -> Option<&mut Profile> {
+        self.profiles.iter_mut().find(|p| p.id == id)
+    }
+
+    pub fn profile_label(&self, id: u32) -> &str {
+        self.profile(id).map_or("Default", Profile::label)
+    }
+
+    /// Every profile's rules, strongest profile first, Default last.
+    pub fn rule_sets(&self) -> impl Iterator<Item = (u32, &[Rule])> {
+        self.profiles.iter().map(|p| (p.id, p.rules.as_slice())).chain([(DEFAULT_PROFILE, self.rules.as_slice())])
+    }
+
+    fn rules_of_mut(&mut self, profile: u32) -> Option<&mut Vec<Rule>> {
+        match profile {
+            DEFAULT_PROFILE => Some(&mut self.rules),
+            id => self.profile_mut(id).map(|p| &mut p.rules),
         }
-        self.rules.sort_by_key(|r| (r.exe.to_lowercase(), r.path.is_some()));
+    }
+
+    /// The rule with this key (from `rule_key`).
+    pub fn rule(&self, key: &str) -> Option<&Rule> {
+        let (profile, key) = split_key(key);
+        self.rule_sets().find(|(id, _)| *id == profile)?.1.iter().find(|r| r.key() == key)
+    }
+
+    pub fn rule_mut(&mut self, key: &str) -> Option<&mut Rule> {
+        let (profile, key) = split_key(key);
+        self.rules_of_mut(profile)?.iter_mut().find(|r| r.key() == key)
+    }
+
+    /// Add a rule to a profile, or replace the one with the same key.
+    pub fn upsert(&mut self, profile: u32, rule: Rule) {
+        let Some(rules) = self.rules_of_mut(profile) else { return };
+        let key = rule.key();
+        match rules.iter_mut().find(|r| r.key() == key) {
+            Some(existing) => *existing = rule,
+            None => rules.push(rule),
+        }
+        rules.sort_by_key(|r| (r.exe.to_lowercase(), r.path.is_some()));
+    }
+
+    pub fn remove_rule(&mut self, key: &str) {
+        let (profile, key) = split_key(key);
+        if let Some(rules) = self.rules_of_mut(profile) {
+            rules.retain(|r| r.key() != key);
+        }
     }
 }
 
