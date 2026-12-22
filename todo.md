@@ -241,7 +241,7 @@ privileges or what it reads.
   launcher restarting its game doesn't flip it.
 
 **Phase 6: Import and export**
-- [ ] Rules and profiles as a versioned JSON file, through the native
+- [x] Rules and profiles as a versioned JSON file, through the native
   open/save dialogs. Import shows what it will add or replace first.
   System rules aren't imported (they need the helper and UAC).
 
