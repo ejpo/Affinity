@@ -246,12 +246,17 @@ mod tests {
         }
     }
 
-    /// Windows works the SID out from the name; ours must be the same.
+    /// Windows makes the SID from the name in capitals: the five parts of
+    /// its SHA-1. Ours must be the same, or the service couldn't write to
+    /// its own log and status.
     #[test]
     fn service_sid_matches_the_name() {
-        let sc = Path::new(&std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\sc.exe");
-        let out = std::process::Command::new(sc).args(["showsid", SERVICE_NAME]).output().unwrap();
-        let out = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(out.contains(SERVICE_SID), "{out}");
+        use windows::Win32::Security::Cryptography::{BCRYPT_SHA1_ALG_HANDLE, BCryptHash};
+        let name: Vec<u8> = SERVICE_NAME.to_uppercase().encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut hash = [0u8; 20];
+        assert!(unsafe { BCryptHash(BCRYPT_SHA1_ALG_HANDLE, None, &name, &mut hash) }.is_ok());
+        let parts: Vec<String> =
+            hash.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()).to_string()).collect();
+        assert_eq!(SERVICE_SID, format!("S-1-5-80-{}", parts.join("-")));
     }
 }

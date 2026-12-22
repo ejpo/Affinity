@@ -1244,8 +1244,8 @@ impl AffinityApp {
     //
     // Affinity itself never runs elevated. Everything that needs
     // administrator rights is a helper command run through a UAC prompt:
-    // install, uninstall, set-rules, set-mode and update. The UAC prompt's
-    // details show the exact command, including every rule. It's always the
+    // install, uninstall, set-rules, set-mode and update. For a rule, the
+    // helper then asks for itself, saying what will change. It's always the
     // helper in Program Files, never a copy somewhere a standard program
     // could swap it while the prompt is open.
 
@@ -1259,12 +1259,14 @@ impl AffinityApp {
         format!(
             "{}. Details: {}",
             sys::Exit::from_code(code).map_or("failed unexpectedly", sys::Exit::message),
-            sys::helper_log().map_or_else(|| sys::HELPER_LOG.to_string(), |p| p.display().to_string()),
+            sys::commands_log().map_or_else(|| sys::COMMANDS_LOG.to_string(), |p| p.display().to_string()),
         )
     }
 
     fn refresh_helper(&mut self) {
         self.helper = sys::HelperState::read();
+        // Does nothing once held; see `presence` for why it might not be.
+        let _ = sys::presence::hold();
     }
 
     /// With the helper set to run only while Affinity runs, start its
@@ -1340,6 +1342,9 @@ impl AffinityApp {
                 match result {
                     Ok(None) => this.set_status("Cancelled at the administrator prompt", false),
                     Ok(Some(0)) => this.set_status(done, false),
+                    Ok(Some(code)) if code == sys::Exit::Declined as u32 => {
+                        this.set_status("Cancelled at the system helper's question. Nothing changed.", false)
+                    }
                     Ok(Some(code)) => this.set_status(format!("System helper: {}", Self::helper_error(code)), true),
                     Err(e) => this.set_status(format!("Couldn't start the system helper: {e}"), true),
                 }

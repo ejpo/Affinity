@@ -9,19 +9,21 @@
 //!   update VERSION      (administrator) download that release's installer and run it
 //!
 //! Affinity runs all but `run` through a UAC prompt and reads the exit code
-//! (see `affinity_helper::Exit`). The UAC prompt's details show the exact
-//! command, including every rule.
+//! (see `affinity_helper::Exit`). `set-rules` then asks for itself, in plain
+//! words, before it changes a rule (`confirm.rs`).
 //!
 //! `install`, `set-mode` and `update` only work from the copy in Program
 //! Files that Affinity's installer puts there. Anywhere else, whoever can
 //! change this file could swap it after the UAC prompt was approved.
 //!
-//! Every command logs what it did, and why it failed, to `log\helper.log`
-//! in the install folder (`Program Files\AffinityTool`): only administrators
-//! and the service can change that file, and anyone can read it.
+//! Every command logs what it did, and why it failed, to files in the
+//! install folder (`Program Files\AffinityTool`) that anyone can read. The
+//! service has `log\helper.log`; the others have `commands.log`, which only
+//! administrators can change.
 
 #![windows_subsystem = "windows"]
 
+mod confirm;
 mod run;
 mod sec;
 mod svc;
@@ -35,7 +37,7 @@ use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDef
 use windows::core::{HSTRING, PCWSTR};
 
 use affinity_helper::{
-    Exit, HELPER_EXE, HELPER_LOG, LOG_DIR, Mode, SystemRule, VERSION, log, reg, same_path, service, task,
+    COMMANDS_LOG, Exit, HELPER_EXE, HELPER_LOG, LOG_DIR, Mode, SystemRule, VERSION, log, reg, same_path, service, task,
 };
 
 fn main() {
@@ -67,11 +69,12 @@ fn main() {
     std::process::exit(exit as i32);
 }
 
-/// Log to the `log` folder in the install folder, but only if nobody but
-/// administrators and the service can change either: SYSTEM writing into a
-/// folder others control could be steered into overwriting other files.
-/// Until then (or if it never passes) lines stay in memory. The elevated
-/// commands create the folder; the service can't.
+/// Log to the install folder (the service: to its `log` folder there), but
+/// only if nobody but administrators, and the service for its own, can
+/// change it: an elevated program writing into a folder others control
+/// could be steered into overwriting other files. Until then (or if it
+/// never passes) lines stay in memory. The elevated commands create the
+/// service's folder; it can't.
 fn log_to_install_dir(service: bool) {
     let Some(dir) = affinity_helper::install_dir() else { return };
     if !dir.is_dir() || sec::check_admin_only(&dir).is_err() {
@@ -91,7 +94,9 @@ fn log_to_install_dir(service: bool) {
             let _ = std::fs::remove_file(dir.join("helper.old.log"));
         }
     }
-    if sec::check_admin_or_service_only(&logs).is_ok() {
+    if !service {
+        log::set_file(dir.join(COMMANDS_LOG));
+    } else if sec::check_admin_or_service_only(&logs).is_ok() {
         log::set_file(logs.join(HELPER_LOG));
     }
 }
@@ -246,6 +251,7 @@ fn uninstall() -> Exit {
             if let Some(d) = dir {
                 log::detach();
                 let _ = std::fs::remove_dir_all(d.join(LOG_DIR));
+                let _ = std::fs::remove_file(d.join(COMMANDS_LOG));
                 let _ = std::fs::remove_dir(d); // only if empty
             }
         }
@@ -268,6 +274,19 @@ fn set_rules(args: &[String]) -> Exit {
         };
         rules.retain(|r| !same_path(&r.path, &rule.path));
         rules.push(rule);
+    }
+    let current: Vec<SystemRule> =
+        reg::read_multi(reg::VALUE_RULES).unwrap_or_default().iter().filter_map(|l| SystemRule::parse(l).ok()).collect();
+    match confirm::changes(&current, &rules).as_slice() {
+        [] => {}
+        [change] => {
+            let shown = change.replace("\n\n", ": ").replace('\n', ", ");
+            if !confirm::ask(change) {
+                return fail(Exit::Declined, "not approved", shown);
+            }
+            log::write(&format!("approved: {shown}"));
+        }
+        many => return fail(Exit::ManyChanges, "refused", format!("{} changes at once", many.len())),
     }
     let lines: Vec<String> = rules.iter().map(SystemRule::to_line).collect();
     match reg::write_multi(reg::VALUE_RULES, &lines) {

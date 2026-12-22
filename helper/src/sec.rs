@@ -383,7 +383,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!strict.is_empty());
         let shown = String::from_utf8_lossy(&sddl.stdout).into_owned();
-        assert!(shown.contains(SERVICE_SID) && shown.contains("(M)"), "{shown}");
+        // By name where the service is installed.
+        let named = format!("NT SERVICE\\{}", affinity_helper::service::SERVICE_NAME);
+        assert!((shown.contains(SERVICE_SID) || shown.contains(&named)) && shown.contains("(M)"), "{shown}");
         assert!(!shown.contains("(I)"), "still inherits: {shown}");
     }
 

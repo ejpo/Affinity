@@ -69,6 +69,7 @@ Filename: "{app}\affinity-helper.exe"; Parameters: "uninstall"; Flags: runhidden
 ; before 0.5.0 kept it.
 Type: filesandordirs; Name: "{app}\log"
 Type: files; Name: "{app}\helper*.log"
+Type: files; Name: "{app}\commands*.log"
 ; Where the helper downloads updates to (UPDATE_DIR in helper/src/lib.rs).
 Type: filesandordirs; Name: "{app}\update"
 

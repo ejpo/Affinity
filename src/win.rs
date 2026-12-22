@@ -29,7 +29,7 @@ use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELL
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, EVENT_SYSTEM_FOREGROUND, FindWindowExW, GetClassNameW, GetForegroundWindow,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, MB_ICONINFORMATION, MB_OK, MessageBoxW, SW_HIDE, SW_SHOW,
-    ShowWindow, WINEVENT_OUTOFCONTEXT,
+    SW_SHOWNORMAL, ShowWindow, WINEVENT_OUTOFCONTEXT,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -262,7 +262,8 @@ pub fn run_elevated(exe: &Path, args: &[String]) -> Result<Option<u32>, String> 
         lpVerb: w!("runas"),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
-        nShow: SW_HIDE.0,
+        // Only set-rules shows anything: its question (helper/src/confirm.rs).
+        nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
     match unsafe { ShellExecuteExW(&mut info) } {

@@ -21,7 +21,7 @@ use windows::Win32::System::Threading::{
 use windows::core::PWSTR;
 
 use affinity_helper::{
-    Exit, HEARTBEAT_SECS, Mode, PASS_SECS, Priority, RuleStatus, State, SystemRule, WITH_APP_GRACE_SECS, drift, log,
+    Exit, HEARTBEAT_SECS, Mode, PASS_SECS, Priority, RuleStatus, State, SystemRule, WITH_APP_GRACE_SECS, core_list, drift, log,
     restore_value,
     drift::DriftLog, presence, reg, same_path,
 };
@@ -115,7 +115,7 @@ fn open_for_change(pid: u32) -> Result<Handle, String> {
         Ok(h) => Ok(h),
         Err(e) if e.code() == E_ACCESSDENIED => match sec::with_debug(|| open(pid, access)) {
             Some(Ok(h)) => {
-                log::write(&format!("pid {pid}: access denied, opened with SeDebugPrivilege on for that call"));
+                log::limited("opened", &format!("pid {pid}: access denied, opened with SeDebugPrivilege on for that call"));
                 Ok(h)
             }
             Some(Err(e)) => Err(format!("{} (it may be a protected process)", e.message().trim())),
@@ -193,7 +193,7 @@ fn restore(pid: u32, created: u64, path: &str, rule: &SystemRule, before: Before
     unsafe {
         if let Some(m) = mask {
             match SetProcessAffinityMask(h.0, m as usize) {
-                Ok(()) => done.push(format!("cores {}", cores(m))),
+                Ok(()) => done.push(format!("cores {}", core_list(m))),
                 Err(e) => done.push(format!("cores FAILED: {}", e.message().trim())),
             }
         }
@@ -218,10 +218,6 @@ fn current(h: HANDLE) -> Before {
     }
 }
 
-fn cores(mask: u64) -> String {
-    (0..64).filter(|i| mask >> i & 1 == 1).map(|i: u32| i.to_string()).collect::<Vec<_>>().join(",")
-}
-
 fn priority_name(class_now: u32) -> String {
     match Priority::ALL.into_iter().find(|p| class(*p).0 == class_now) {
         Some(p) => p.as_str().to_string(),
@@ -237,7 +233,7 @@ fn drift(rule: &SystemRule, system_mask: u64, mask: Option<u64>, class_now: Opti
     let mut parts = Vec::new();
     if let (Some(want), Some(now)) = (rule.affinity.map(|m| m & system_mask), mask) {
         if want != now {
-            parts.push(format!("cores {} instead of {}", cores(now), cores(want)));
+            parts.push(format!("cores {} instead of {}", core_list(now), core_list(want)));
         }
     }
     if let (Some(p), Some(now)) = (rule.priority, class_now) {
@@ -271,6 +267,11 @@ fn summarise(rules: &[SystemRule], outcomes: &HashMap<(u32, u64), (String, Outco
             RuleStatus { path: rule.path.clone(), state, detail }.to_line()
         })
         .collect()
+}
+
+/// A kind of log line for `log::limited`: one per rule.
+fn kind(what: &str, rule: &str) -> String {
+    format!("{what} {}", rule.to_lowercase())
 }
 
 /// Runs until `stop` is set, the helper is turned off or, by default,
@@ -394,15 +395,18 @@ pub fn run(stop: HANDLE) -> Exit {
                 let Some(how) = drift(rule, system_mask, mask, class_now) else { continue };
                 if drifts.entry(key).or_default().too_many(Instant::now()) {
                     let why = drift::gave_up(&how);
-                    log::write(&format!("pid {pid} {path}: FAILED: {why}"));
+                    log::limited(&kind("gave up", path), &format!("pid {pid} {path}: FAILED: {why}"));
                     *outcome = Outcome::Failed(why);
                 } else {
                     *outcome = apply(pid, &query, rule, system_mask);
                     match outcome {
-                        Outcome::Applied => log::write(&format!("pid {pid} {path}: changed to {how}; re-applied")),
-                        Outcome::Failed(why) | Outcome::Skipped(why) => {
-                            log::write(&format!("pid {pid} {path}: changed to {how}; re-applying FAILED: {why}"))
+                        Outcome::Applied => {
+                            log::limited(&kind("drift", path), &format!("pid {pid} {path}: changed to {how}; re-applied"))
                         }
+                        Outcome::Failed(why) | Outcome::Skipped(why) => log::limited(
+                            &kind("drift failed", path),
+                            &format!("pid {pid} {path}: changed to {how}; re-applying FAILED: {why}"),
+                        ),
                         Outcome::NotOurs => {}
                     }
                 }
@@ -418,12 +422,21 @@ pub fn run(stop: HANDLE) -> Exit {
                 }
                 None => Outcome::NotOurs,
             };
-            // First time this process is seen.
+            // First time this process is seen. Any program can start more
+            // of them, so each kind is limited. One that isn't ours goes by
+            // its name, which is a rule's: its path could be anything.
             match &outcome {
-                Outcome::NotOurs => log::write(&format!("pid {pid} {path}: same name, different path; left alone")),
-                Outcome::Applied => log::write(&format!("pid {pid} {path}: applied")),
-                Outcome::Skipped(why) => log::write(&format!("pid {pid} {path}: skipped: {why}")),
-                Outcome::Failed(why) => log::write(&format!("pid {pid} {path}: FAILED: {why}")),
+                Outcome::NotOurs => log::limited(
+                    &kind("not ours", &name),
+                    &format!("pid {pid} {path}: same name, different path; left alone"),
+                ),
+                Outcome::Applied => log::limited(&kind("applied", &path), &format!("pid {pid} {path}: applied")),
+                Outcome::Skipped(why) => {
+                    log::limited(&kind("skipped", &path), &format!("pid {pid} {path}: skipped: {why}"))
+                }
+                Outcome::Failed(why) => {
+                    log::limited(&kind("failed", &path), &format!("pid {pid} {path}: FAILED: {why}"))
+                }
             }
             outcomes.insert(key, (path, outcome));
         }
@@ -509,7 +522,7 @@ mod tests {
         let high = HIGH_PRIORITY_CLASS.0;
         let normal = NORMAL_PRIORITY_CLASS.0;
         assert_eq!(drift(&rule, 0xffff, Some(0x4000), Some(high)), None);
-        assert_eq!(drift(&rule, 0xffff, Some(0xc000), Some(high)).unwrap(), "cores 14,15 instead of 14");
+        assert_eq!(drift(&rule, 0xffff, Some(0xc000), Some(high)).unwrap(), "cores 14, 15 instead of 14");
         assert_eq!(
             drift(&rule, 0xffff, Some(0x8000), Some(normal)).unwrap(),
             "cores 15 instead of 14, priority Normal instead of High"
