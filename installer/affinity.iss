@@ -61,18 +61,23 @@ Filename: "{app}\Affinity.exe"; Description: "Start Affinity"; Flags: nowait pos
 Filename: "{win}\explorer.exe"; Parameters: """{app}\Affinity.exe"""; Description: "Start Affinity"; Flags: nowait postinstall; Check: StartAfterUpdate
 
 [UninstallRun]
-; Removes the optional system helper (its task and settings), if it was on.
+; Removes the optional system helper (its service and settings), if it was on.
 Filename: "{app}\affinity-helper.exe"; Parameters: "uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveSystemHelper"
 
 [UninstallDelete]
-; The system helper's log (helper.log, helper.old.log), written next to it.
+; The system helper's log (LOG_DIR in helper/src/lib.rs), and where versions
+; before 0.5.0 kept it.
+Type: filesandordirs; Name: "{app}\log"
 Type: files; Name: "{app}\helper*.log"
 ; Where the helper downloads updates to (UPDATE_DIR in helper/src/lib.rs).
 Type: filesandordirs; Name: "{app}\update"
 
 [Code]
 const
-  HelperTask = 'AffinityTool system helper';
+  // SERVICE_NAME in helper/src/service.rs.
+  HelperService = 'AffinityToolHelper';
+  // What ran the helper before 0.5.0.
+  OldHelperTask = 'AffinityTool system helper';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   RunValue = 'AffinityTool';
 
@@ -91,8 +96,12 @@ var
   Code: Integer;
 begin
   // A running system helper keeps affinity-helper.exe locked; stop it.
-  // It is set up again after the files are replaced.
-  Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN "' + HelperTask + '"', '', SW_HIDE,
+  // It is set up again after the files are replaced. "net stop" waits until
+  // the service has stopped; its process needs a moment longer to go.
+  Exec(ExpandConstant('{sys}\net.exe'), 'stop ' + HelperService, '', SW_HIDE, ewWaitUntilTerminated, Code);
+  if Code = 0 then
+    Sleep(1000);
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN "' + OldHelperTask + '"', '', SW_HIDE,
     ewWaitUntilTerminated, Code);
   Result := '';
 end;

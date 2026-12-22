@@ -67,28 +67,30 @@
 ### System helper (optional, off by default)
 Services such as `audiodg.exe` (the Windows audio engine, run by LOCAL SERVICE) refuse changes from other programs, even ones run as administrator. Windows only lets a process with `SeDebugPrivilege` change them. Affinity itself never runs elevated, so for those processes there's an optional helper. It needs the installed version of Affinity; the portable one doesn't include it.
 
-- **Turning it on:** tick **System helper** under *System rules*. A UAC prompt asks for administrator approval. On approval, a Task Scheduler task, *AffinityTool system helper*, is registered to run `C:\Program Files\AffinityTool\affinity-helper.exe` as SYSTEM.
+- **Turning it on:** tick **System helper** under *System rules*. A UAC prompt asks for administrator approval. On approval, a Windows service, *AffinityTool system helper*, is registered to run `C:\Program Files\AffinityTool\affinity-helper.exe` as SYSTEM.
 - **Using it:** select a process Affinity can't change and press **Apply as system rule**. Each new or removed system rule asks for administrator approval; the prompt's details show the exact rule. The helper applies it within a few seconds, and again every time that program starts, before anyone logs on.
 - **Disabling or removing a system rule** (right-click, the details pane, or ✕) also asks for administrator approval. The helper then puts back the processes the rule changed, with the same reset as saved rules; a Realtime original goes back as Normal, since the helper never sets Realtime. A disabled system rule stays in the list, marked *Disabled*.
 - **Keeping it applied:** every 2 seconds the helper checks that each process it changed still matches its rule, and puts it back if something else (another tool, Task Manager) has changed it. Each correction is logged. If a process is changed back more than 5 times in a minute, the helper stops correcting it and marks the rule *Failed: something else keeps changing it*, so two tools never fight forever. While a system rule exists, changing that process by hand is undone within 2 seconds; edit or remove the rule instead.
-- **When it runs:** by default, **only while Affinity is running** (including in the tray). Affinity starts the helper's task when it opens, and the helper stops a few seconds after the last Affinity quits, so the SYSTEM process exists only while you use Affinity. Processes keep the cores it set. To apply system rules from boot instead, before anyone logs on, untick *Run the helper only while Affinity runs* (a UAC prompt, like a rule change).
-  - Starting the task needs no UAC prompt: in this mode the task lets logged-on users *run* it, and nothing more. Running it only ever starts the fixed helper in Program Files, which applies the rules administrators approved.
+- **When it runs:** by default, **only while Affinity is running** (including in the tray). Affinity starts the helper's service when it opens, and the helper stops a few seconds after the last Affinity quits, so the SYSTEM process exists only while you use Affinity. Processes keep the cores it set. To apply system rules from boot instead, before anyone logs on, untick *Run the helper only while Affinity runs* (a UAC prompt, like a rule change).
+  - Starting the service needs no UAC prompt: in this mode it lets people logged on at this PC *start* it, and nothing more. They can't stop or change it, and other services and network logons can't start it. Starting it only ever runs the fixed helper in Program Files, which applies the rules administrators approved.
   - Affinity tells the helper it's running by holding `Global\AffinityTool.Running` open. Anything could create that object, but it can only keep the helper running, never make it do anything else.
 - **At startup:** no UAC prompt in either mode. *Start with Windows* starts Affinity as a standard program, which starts the helper (or it's already running from boot). Administrator approval is only needed to turn the helper on or off, change when it runs, or add, change or remove a system rule.
-- **Turning it off:** untick the box (one more UAC prompt). This removes the task and the system rules.
+- **Turning it off:** untick the box (one more UAC prompt). This removes the service and the system rules.
 - **Status:** the *System rules* list shows whether the helper is running, and for each rule whether it was applied, is waiting for the program to start, or failed and why.
 
 ### Logs
-- **`C:\Program Files\AffinityTool\helper.log`:** what the system helper did: each install, uninstall and rule change, the privileges it kept, and the result for every process a system rule matched, with the reason when something failed. Only administrators can change it; anyone can read it. The helper only writes there after checking that only administrators can change the folder.
+- **`C:\Program Files\AffinityTool\log\helper.log`:** what the system helper did: each install, uninstall and rule change, the privileges it kept, and the result for every process a system rule matched, with the reason when something failed. Only administrators and the helper's service can change it; anyone can read it. The helper only writes there after checking that nobody else can change the folder.
 - **`%LOCALAPPDATA%\AffinityTool\app.log`:** the app's side: startup (including starts hidden at logon and second launches), each saved rule applied or failed with the cores and priority, changes made by hand, rules saved and removed, saved rules turned on or off, tray menu commands, the startup setting, each helper command it ran through a UAC prompt with how the prompt was answered and the exit code, and any error shown in the window. **☰ → Open log folder** opens it.
 
 Each log is moved to `*.old.log` once it passes 512 KB, so together they never take more than about 2 MB.
 
 How it's kept small and hard to misuse:
 - **A separate, tiny program.** The helper is a ~500 KB exe with no user interface and no third-party code beyond Microsoft's `windows` crate. The GPUI app is never elevated.
-- **Fewest privileges.** Before doing anything else, it permanently removes every privilege except two: `SeDebugPrivilege`, which it switches on only for the single call that opens a target process and off again straight after, and `SeChangeNotifyPrivilege`, which Windows requires. If either step fails, it exits. Task Scheduler can't restrict a SYSTEM task's privileges itself; it only allows that for LOCAL SERVICE and NETWORK SERVICE tasks.
+- **Fewest privileges.** Windows starts the service with only two privileges: `SeDebugPrivilege`, which the helper switches on only for the single call that opens a target process and off again straight after, and `SeChangeNotifyPrivilege`, which Windows requires. The helper then removes any others itself as well, and exits if that fails.
+- **Can't change the PC.** The service runs with a write-restricted token: although it's SYSTEM, Windows only lets it write to its own log folder and its status key. It can't change its own exe, its rules, or other files and settings.
+- **Locked down.** At startup it permanently gives up starting programs, generating code, and loading DLLs that aren't Microsoft's or come from the network. Both exes are built with Control Flow Guard.
 - **Limited access to targets.** Opened processes only ever get the right to set and query affinity and priority, never to read or write memory, inject code or start threads.
-- **Input only administrators can change.** Rules live in `HKLM\SOFTWARE\AffinityTool`, which standard users can read but not write. Nothing a standard program writes (`%APPDATA%`, files, the clipboard) can steer the helper, and there's no pipe or socket to talk to it.
+- **Input only administrators can change.** Rules live in `HKLM\SOFTWARE\AffinityTool`, which standard users can read but not write. Each time it starts, the helper checks that this is still so, for that key and for its own folder, and exits if it isn't. Nothing a standard program writes (`%APPDATA%`, files, the clipboard) can steer the helper, and there's no pipe or socket to talk to it.
 - **Where it may act:**
   - Rules match a program's **full path**, not just its name.
   - The helper only acts on processes running at **high or system integrity** (services and programs run as administrator). A standard user can't start such a process, so they can't get the helper to act on a program of their choosing. Standard processes are left to Affinity's own rules.
@@ -97,7 +99,7 @@ How it's kept small and hard to misuse:
   - **At least one CPU core.**
   - **Never touches core Windows processes:** `csrss`, `lsass`, `wininit`, `winlogon`, `services`, `smss`, `dwm` and similar, nor the helper itself.
   - **Protected processes:** Windows blocks protected processes (PPL, such as Defender) anyway.
-- **Install location checks.** The helper only sets itself up from the copy the installer put in Program Files, found through Windows' known-folder API rather than environment variables. It never copies itself there from anywhere else: a file in a folder you can write to could be swapped by malware while the UAC prompt is open. It also refuses to register the task if anyone but SYSTEM, Administrators or TrustedInstaller could change the exe, its folder or Program Files itself.
+- **Install location checks.** The helper only sets itself up from the copy the installer put in Program Files, found through Windows' known-folder API rather than environment variables. It never copies itself there from anywhere else: a file in a folder you can write to could be swapped by malware while the UAC prompt is open. It also refuses to register the service if anyone but SYSTEM, Administrators or TrustedInstaller could change the exe, its folder or Program Files itself.
 - **DLL hijacking blocked.** Its DLL imports resolve from System32 only (`/DEPENDENTLOADFLAG`, plus `SetDefaultDllDirectories`), so DLLs placed next to it are never loaded.
 
 Affinity itself also removes every privilege except `SeIncreaseBasePriorityPrivilege` (Realtime priority) and `SeChangeNotifyPrivilege` at startup. *About Affinity* lists the privileges it holds.
@@ -217,7 +219,9 @@ Each push to `main` builds again and publishes a release tagged with the version
 | `helper/src/update.rs` | The `update` command: download, check and run a newer installer |
 | `helper/src/run.rs` | The helper's enforcement loop |
 | `helper/src/sec.rs` | Privilege removal, the SeDebugPrivilege window, integrity and folder-permission checks |
-| `helper/src/task.rs` | The helper's Task Scheduler task |
+| `helper/src/service.rs` | Shared with the app: the helper's Windows service, its restrictions and who may start it |
+| `helper/src/svc.rs` | The service's own side: starting, stopping |
+| `helper/src/task.rs` | Removes the scheduled task that ran the helper before 0.5.0 |
 | `helper/src/presence.rs` | The marker that tells the helper Affinity is running |
 | `installer/affinity.iss` | Inno Setup installer script |
 | `assets/` | Icon sources, resource script, generated third-party licenses |

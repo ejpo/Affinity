@@ -12,6 +12,7 @@ pub mod drift;
 pub mod log;
 pub mod presence;
 pub mod reg;
+pub mod service;
 pub mod task;
 
 /// Whether this process runs with an elevated (administrator) token.
@@ -49,10 +50,10 @@ pub const HELPER_EXE: &str = "affinity-helper.exe";
 pub const INSTALL_DIR: &str = "AffinityTool";
 /// Folder inside the install folder that updates are downloaded to.
 pub const UPDATE_DIR: &str = "update";
-/// The helper's log, in its install folder.
+/// Folder inside the install folder for the helper's log: the only place on
+/// disk the service can write to.
+pub const LOG_DIR: &str = "log";
 pub const HELPER_LOG: &str = "helper.log";
-/// Task Scheduler task that runs the helper as SYSTEM.
-pub const TASK_NAME: &str = "AffinityTool system helper";
 
 /// Program Files, as Windows records it (not from the environment, which
 /// whoever started the process controls).
@@ -72,13 +73,18 @@ pub fn install_dir() -> Option<std::path::PathBuf> {
     program_files().map(|p| p.join(INSTALL_DIR))
 }
 
+/// The helper's log file.
+pub fn helper_log() -> Option<std::path::PathBuf> {
+    install_dir().map(|d| d.join(LOG_DIR).join(HELPER_LOG))
+}
+
 /// When the helper runs. Stored with the rules in HKLM, so changing it
 /// needs administrator approval, like a rule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
-    /// The default: only while Affinity is running (in any session). No
-    /// boot trigger; Affinity starts the task when it opens, and the helper
-    /// exits soon after the last Affinity closes.
+    /// The default: only while Affinity is running (in any session).
+    /// Affinity starts the service when it opens, and the helper exits soon
+    /// after the last Affinity closes.
     #[default]
     WithApp,
     /// From boot, before anyone logs on, until turned off.
@@ -343,7 +349,7 @@ pub enum Exit {
     BadRule = 4,
     UnsafeLocation = 5,
     Registry = 7,
-    Task = 8,
+    Service = 8,
     Privileges = 9,
     NotInstalled = 10,
     Download = 11,
@@ -359,7 +365,7 @@ impl Exit {
             Exit::BadRule,
             Exit::UnsafeLocation,
             Exit::Registry,
-            Exit::Task,
+            Exit::Service,
             Exit::Privileges,
             Exit::NotInstalled,
             Exit::Download,
@@ -375,10 +381,10 @@ impl Exit {
             Exit::Usage => "the helper didn't understand the request (version mismatch?)",
             Exit::NotAdmin => "the helper needs administrator rights for this",
             Exit::BadRule => "a rule was rejected by the helper's safety limits",
-            Exit::UnsafeLocation => "the helper's install folder can be changed by non-administrators, so it refused",
+            Exit::UnsafeLocation => "the helper's folder or settings can be changed by non-administrators, so it refused",
             Exit::Registry => "couldn't write the helper's settings to the registry",
-            Exit::Task => "couldn't set up the helper's Task Scheduler task",
-            Exit::Privileges => "couldn't reduce the helper's privileges, so it stopped",
+            Exit::Service => "couldn't set up or start the helper's Windows service",
+            Exit::Privileges => "couldn't reduce the helper's privileges or access, so it stopped",
             Exit::NotInstalled => "this only works with the helper Affinity's installer puts in Program Files",
             Exit::Download => "couldn't download the update, or it didn't pass its checks",
             Exit::Installer => "couldn't start the downloaded installer",

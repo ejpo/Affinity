@@ -24,7 +24,7 @@ env:
   # (Cargo caps lints for dependencies, so their warnings don't count.)
   # crt-static links the C runtime into both exes; it repeats
   # .cargo/config.toml, which RUSTFLAGS replaces.
-  RUSTFLAGS: -D warnings -C target-feature=+crt-static
+  RUSTFLAGS: -D warnings -C target-feature=+crt-static -C control-flow-guard
 
 jobs:
   # Decides whether anything that reaches a build changed. Only files on

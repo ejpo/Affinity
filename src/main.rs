@@ -342,7 +342,7 @@ struct AffinityApp {
     /// A UAC prompt, or the helper command it started, is in progress.
     helper_busy: bool,
     /// With the helper set to run only while Affinity runs: when Affinity
-    /// last started its task, and the error if that failed.
+    /// last started its service, and the error if that failed.
     helper_start: Option<(std::time::Instant, Option<String>)>,
     /// Rate limits for rule notifications.
     notes: Notes,
@@ -1259,8 +1259,7 @@ impl AffinityApp {
         format!(
             "{}. Details: {}",
             sys::Exit::from_code(code).map_or("failed unexpectedly", sys::Exit::message),
-            sys::install_dir()
-                .map_or_else(|| sys::HELPER_LOG.to_string(), |d| d.join(sys::HELPER_LOG).display().to_string()),
+            sys::helper_log().map_or_else(|| sys::HELPER_LOG.to_string(), |p| p.display().to_string()),
         )
     }
 
@@ -1268,10 +1267,10 @@ impl AffinityApp {
         self.helper = sys::HelperState::read();
     }
 
-    /// With the helper set to run only while Affinity runs, start its task
-    /// whenever it isn't running: at startup, and if it stops while Affinity
-    /// is open. No UAC prompt: the task lets logged-on users run it (and
-    /// nothing more). At most every 30 seconds.
+    /// With the helper set to run only while Affinity runs, start its
+    /// service whenever it isn't running: at startup, and if it stops while
+    /// Affinity is open. No UAC prompt: the service lets people logged on at
+    /// this PC start it (and nothing more). At most every 30 seconds.
     fn maybe_start_helper(&mut self, cx: &mut Context<Self>) {
         const RETRY: Duration = Duration::from_secs(30);
         if !self.helper.installed || self.helper.mode != sys::Mode::WithApp || self.helper.running || self.helper_busy {
@@ -1281,11 +1280,11 @@ impl AffinityApp {
             return;
         }
         self.helper_start = Some((std::time::Instant::now(), None));
-        sys::log::write("starting the system helper's task (it runs only while Affinity runs)");
+        sys::log::write("starting the system helper's service (it runs only while Affinity runs)");
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async { sys::task::start() }).await;
+            let result = cx.background_executor().spawn(async { sys::service::start() }).await;
             if let Err(e) = &result {
-                sys::log::write(&format!("couldn't start the helper's task: {e}"));
+                sys::log::write(&format!("couldn't start the helper's service: {e}"));
             }
             let _ = this.update(cx, |this, cx| {
                 if let Some((_, error)) = this.helper_start.as_mut() {

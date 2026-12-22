@@ -1,4 +1,4 @@
-//! `affinity-helper run`: what the SYSTEM task runs. Every couple of seconds
+//! What the helper's service does (`svc.rs` starts it). Every couple of seconds
 //! it applies the system rules to newly started matching processes, puts
 //! back any that something else has changed since (up to a limit), and
 //! records what happened, for the app to show.
@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, FILETIME, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, FILETIME, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::{SE_CHANGE_NOTIFY_NAME, SE_DEBUG_NAME};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -16,7 +16,7 @@ use windows::Win32::System::Threading::{
     GetProcessTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess,
     PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SET_INFORMATION, QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass,
-    SetProcessAffinityMask,
+    SetProcessAffinityMask, WaitForSingleObject,
 };
 use windows::core::PWSTR;
 
@@ -273,9 +273,13 @@ fn summarise(rules: &[SystemRule], outcomes: &HashMap<(u32, u64), (String, Outco
         .collect()
 }
 
-pub fn run() -> Exit {
+/// Runs until `stop` is set, the helper is turned off or, by default,
+/// Affinity closes.
+pub fn run(stop: HANDLE) -> Exit {
     // First, before reading anything: keep only SeDebugPrivilege (off until
-    // needed) and SeChangeNotifyPrivilege. Refuse to run if that fails.
+    // needed) and SeChangeNotifyPrivilege. Windows already gives the
+    // service no others (`service.rs`), but switches these on. Refuse to
+    // run if that fails.
     if let Err(e) = sec::keep_only_privileges(&[SE_DEBUG_NAME, SE_CHANGE_NOTIFY_NAME]) {
         log::write(&format!("couldn't reduce privileges: {e}"));
         return Exit::Privileges;
@@ -283,6 +287,26 @@ pub fn run() -> Exit {
     let kept: Vec<String> =
         sec::privileges().into_iter().map(|(n, on)| format!("{n}{}", if on { " (on)" } else { "" })).collect();
     log::write(&format!("privileges kept: {}", if kept.is_empty() { "none".into() } else { kept.join(", ") }));
+    let failed = sec::lock_down();
+    // Older versions of Windows lack some of these, so carry on without.
+    log::write(&if failed.is_empty() {
+        "locked down: no starting programs, generated code or others' DLLs".to_string()
+    } else {
+        format!("locked down, except: {}", failed.join(", "))
+    });
+    // Checked when it was installed too, but anything could have changed
+    // since. Rules others could change aren't administrators' rules.
+    if let Err(exit) = crate::installed_exe() {
+        return exit;
+    }
+    if let Err(e) = sec::check_key_admin_only(reg::KEY) {
+        return crate::fail(Exit::UnsafeLocation, "unsafe settings", e);
+    }
+    // The restriction itself must be in force, not just asked for.
+    if reg::can_change_settings() {
+        return crate::fail(Exit::Privileges, "refused", "Windows isn't limiting what the service can write to");
+    }
+    log::write("write-restricted: can't change its own settings");
     log::write(&format!("mode: {}", Mode::current().as_str()));
     let system_mask = system_mask();
     let mut last_rules: Option<Vec<String>> = None;
@@ -306,8 +330,8 @@ pub fn run() -> Exit {
             return Exit::Ok;
         }
         // Only while Affinity runs (the default): stop once none has been
-        // running for a few seconds. Affinity starts the task again when it
-        // opens. Processes keep the cores the helper set.
+        // running for a few seconds. Affinity starts the service again when
+        // it opens. Processes keep the cores the helper set.
         if Mode::current() == Mode::WithApp && !presence::app_running() {
             let since = *absent_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_secs(WITH_APP_GRACE_SECS) {
@@ -429,8 +453,23 @@ pub fn run() -> Exit {
                 Err(_) => {}
             }
         }
-        std::thread::sleep(Duration::from_secs(PASS_SECS));
+        // Between passes: wait, unless Windows asks the service to stop.
+        if unsafe { WaitForSingleObject(stop, PASS_SECS as u32 * 1000) } == WAIT_OBJECT_0 {
+            log::write("asked to stop");
+            let _ = reg::write_qword(reg::VALUE_HEARTBEAT, 0);
+            return Exit::Ok;
+        }
     }
+}
+
+/// For the test of `sec::lock_down`: the calls each pass makes still work.
+#[cfg(test)]
+pub fn can_still_look_around() -> bool {
+    let me = std::process::id();
+    processes().iter().any(|(pid, _)| *pid == me)
+        && open(me, PROCESS_QUERY_LIMITED_INFORMATION).is_ok_and(|h| image_path(h.0).is_some() && current(h.0).0.is_some())
+        && affinity_helper::install_dir().is_some()
+        && sec::check_key_admin_only(r"SYSTEM\CurrentControlSet\Control\Lsa").is_ok()
 }
 
 #[cfg(test)]

@@ -6,7 +6,9 @@ use std::path::Path;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL, LUID, LocalFree,
 };
-use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT, SE_OBJECT_TYPE, SE_REGISTRY_KEY,
+};
 use windows::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetAce,
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
@@ -14,8 +16,13 @@ use windows::Win32::Security::{
     TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES,
     TOKEN_QUERY, TokenIntegrityLevel, TokenPrivileges,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcessToken, PROCESS_MITIGATION_POLICY, ProcessChildProcessPolicy, ProcessDynamicCodePolicy,
+    ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy, ProcessSignaturePolicy, SetProcessMitigationPolicy,
+};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
+
+use affinity_helper::service::SERVICE_SID;
 
 /// An access token, closed on drop.
 struct Token(HANDLE);
@@ -160,6 +167,32 @@ pub fn integrity_rid(process: HANDLE) -> Option<u32> {
     }
 }
 
+/// Switch off what the service never needs, for good: nothing in this
+/// process can turn it back on. If a bug ever let someone run code here,
+/// they'd have no way to start a program, make new code or load a DLL that
+/// isn't Microsoft's. Returns what couldn't be switched off, which older
+/// versions of Windows don't all support.
+///
+/// Each policy is a set of bits; the comments give their names.
+pub fn lock_down() -> Vec<String> {
+    let policies: [(&str, PROCESS_MITIGATION_POLICY, u32); 5] = [
+        ("starting programs", ProcessChildProcessPolicy, 0b1), // NoChildProcessCreation
+        ("generated code", ProcessDynamicCodePolicy, 0b1),     // ProhibitDynamicCode
+        ("DLLs that aren't Microsoft's", ProcessSignaturePolicy, 0b1), // MicrosoftSignedOnly
+        ("input and shell extensions", ProcessExtensionPointDisablePolicy, 0b1), // DisableExtensionPoints
+        // NoRemoteImages, NoLowMandatoryLabelImages, PreferSystem32Images
+        ("DLLs from the network", ProcessImageLoadPolicy, 0b111),
+    ];
+    policies
+        .into_iter()
+        .filter_map(|(what, policy, flags)| {
+            unsafe { SetProcessMitigationPolicy(policy, (&raw const flags).cast(), size_of::<u32>()) }
+                .err()
+                .map(|e| format!("{what} ({})", e.message().trim()))
+        })
+        .collect()
+}
+
 const SYSTEM: &str = "S-1-5-18";
 const ADMINISTRATORS: &str = "S-1-5-32-544";
 const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
@@ -182,20 +215,39 @@ const WRITE_RIGHTS: u32 = 0x2 // FILE_WRITE_DATA / FILE_ADD_FILE
     | 0x1000_0000 // GENERIC_ALL
     | 0x4000_0000; // GENERIC_WRITE
 
+/// The same for a registry key: set values, make subkeys or links, delete
+/// or re-permission it.
+const KEY_WRITE_RIGHTS: u32 =
+    0x2 | 0x4 | 0x20 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x200_0000 | 0x1000_0000 | 0x4000_0000;
+
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const INHERIT_ONLY_ACE: u8 = 0x08;
 
 /// Fails unless the owner is SYSTEM, Administrators or TrustedInstaller and
 /// nobody else is granted a right that could change or replace `path`.
 pub fn check_admin_only(path: &Path) -> Result<(), String> {
-    let shown = path.display();
+    check_writers(&path.display().to_string(), SE_FILE_OBJECT, WRITE_RIGHTS, None)
+}
+
+/// The same for a folder the helper's service may write to as well.
+pub fn check_admin_or_service_only(path: &Path) -> Result<(), String> {
+    check_writers(&path.display().to_string(), SE_FILE_OBJECT, WRITE_RIGHTS, Some(SERVICE_SID))
+}
+
+/// The same for a key under HKEY_LOCAL_MACHINE.
+pub fn check_key_admin_only(key: &str) -> Result<(), String> {
+    check_writers(&format!("MACHINE\\{key}"), SE_REGISTRY_KEY, KEY_WRITE_RIGHTS, None)
+}
+
+fn check_writers(shown: &str, kind: SE_OBJECT_TYPE, write_rights: u32, also: Option<&str>) -> Result<(), String> {
+    let trusted = |sid: &str| trusted(sid) || also == Some(sid);
     let mut owner = PSID::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
         let rc = GetNamedSecurityInfoW(
-            &HSTRING::from(path.as_os_str()),
-            SE_FILE_OBJECT,
+            &HSTRING::from(shown),
+            kind,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             Some(&mut owner),
             None,
@@ -225,16 +277,15 @@ pub fn check_admin_only(path: &Path) -> Result<(), String> {
                     ACCESS_ALLOWED_ACE_TYPE => {
                         let allowed = &*ace.cast::<ACCESS_ALLOWED_ACE>();
                         let sid = sid_string(PSID((&raw const allowed.SidStart).cast_mut().cast())).unwrap_or_default();
-                        if allowed.Mask & WRITE_RIGHTS != 0 && !trusted(&sid) {
+                        if allowed.Mask & write_rights != 0 && !trusted(&sid) {
                             return Err(format!("{sid} can change {shown}"));
                         }
                     }
                     // Deny entries only take rights away.
                     1 | 6 | 10 | 12 => {}
-                    // Object and callback allow entries: unusual on files, so
+                    // Object and callback allow entries, and anything else:
                     // refuse rather than guess what they grant.
-                    5 | 9 | 11 => return Err(format!("{shown} has an unusual permission entry")),
-                    _ => {}
+                    _ => return Err(format!("{shown} has an unusual permission entry")),
                 }
             }
             Ok(())
@@ -244,9 +295,97 @@ pub fn check_admin_only(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Set a folder's permissions, replacing what it inherits.
+pub fn protect_log_folder(dir: &Path) -> Result<(), String> {
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SetNamedSecurityInfoW,
+    };
+    use windows::Win32::Security::{GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION};
+    // Files inside get the same. FA is everything, FRFX read and list,
+    // 0x1301bf "modify": all but changing the permissions or the owner.
+    let sddl = format!("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FRFX;;;BU)(A;OICI;0x1301bf;;;{SERVICE_SID})");
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(sddl), SDDL_REVISION_1, &mut sd, None)
+            .map_err(|e| e.message())?;
+        let (mut present, mut defaulted) = (Default::default(), Default::default());
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let result = GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted)
+            .map_err(|e| e.message())
+            .and_then(|()| {
+                let rc = SetNamedSecurityInfoW(
+                    &HSTRING::from(dir.as_os_str()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(dacl),
+                    None,
+                );
+                if rc == ERROR_SUCCESS { Ok(()) } else { Err(rc.to_hresult().message()) }
+            });
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `lock_down` in a process of its own, since it can't be undone:
+    /// this test starts itself again, and the copy checks what it lost and
+    /// that the helper's own work still goes through.
+    #[test]
+    fn lock_down_blocks_programs_but_not_the_helper() {
+        const CHILD: &str = "AFFINITY_TEST_LOCK_DOWN";
+        if std::env::var_os(CHILD).is_some() {
+            let failed = lock_down();
+            assert!(failed.is_empty(), "{failed:?}");
+            let started = std::process::Command::new(r"C:\Windows\System32\whoami.exe").output();
+            assert!(started.is_err(), "still starts programs");
+            assert!(crate::run::can_still_look_around());
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sec::tests::lock_down_blocks_programs_but_not_the_helper", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    fn registry_permissions_are_checked() {
+        // Only administrators can change this one.
+        check_key_admin_only(r"SYSTEM\CurrentControlSet\Control\Lsa").unwrap();
+        assert!(check_key_admin_only(r"SOFTWARE\No such key, surely").is_err());
+    }
+
+    /// The log folder's permissions: right for the service, refused as a
+    /// place for anything that must be administrators' alone.
+    #[test]
+    fn log_folder_is_for_administrators_and_the_service() {
+        let dir = std::env::temp_dir().join(format!("affinity-log-acl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        protect_log_folder(&dir).unwrap();
+        // A standard test run owns the folder, which the check refuses
+        // before it gets to the entries; an elevated one doesn't.
+        if is_elevated() {
+            check_admin_or_service_only(&dir).unwrap();
+        }
+        let strict = check_admin_only(&dir).unwrap_err();
+        let sddl = std::process::Command::new(r"C:\Windows\System32\icacls.exe").arg(&dir).output().unwrap();
+        // The owner can always take the folder back to delete it.
+        let _ = std::process::Command::new(r"C:\Windows\System32\icacls.exe").arg(&dir).arg("/reset").output();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!strict.is_empty());
+        let shown = String::from_utf8_lossy(&sddl.stdout).into_owned();
+        assert!(shown.contains(SERVICE_SID) && shown.contains("(M)"), "{shown}");
+        assert!(!shown.contains("(I)"), "still inherits: {shown}");
+    }
 
     #[test]
     fn windows_folder_is_admin_only() {
