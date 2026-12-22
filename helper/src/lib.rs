@@ -7,6 +7,7 @@
 //! `HKLM\SOFTWARE`), so every change to a system rule needs a UAC prompt and
 //! nothing a standard process writes can steer the helper.
 
+pub mod download;
 pub mod drift;
 pub mod log;
 pub mod presence;
@@ -41,11 +42,13 @@ pub fn elevation() -> windows::core::Result<bool> {
 }
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// File name of the helper exe, next to `Affinity.exe` and once installed.
+/// File name of the helper exe, next to `Affinity.exe` in Program Files.
 pub const HELPER_EXE: &str = "affinity-helper.exe";
 /// Folder in Program Files the helper (and the installer) installs into.
 /// Not "Affinity": that folder belongs to Serif's Affinity apps.
 pub const INSTALL_DIR: &str = "AffinityTool";
+/// Folder inside the install folder that updates are downloaded to.
+pub const UPDATE_DIR: &str = "update";
 /// The helper's log, in its install folder.
 pub const HELPER_LOG: &str = "helper.log";
 /// Task Scheduler task that runs the helper as SYSTEM.
@@ -330,8 +333,8 @@ impl RuleStatus {
     }
 }
 
-/// Exit codes of the helper's install, uninstall and set-rules commands.
-/// The app runs those elevated and reads the code back.
+/// Exit codes of the helper's commands. The app runs those elevated and
+/// reads the code back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
     Ok = 0,
@@ -339,10 +342,12 @@ pub enum Exit {
     NotAdmin = 3,
     BadRule = 4,
     UnsafeLocation = 5,
-    Copy = 6,
     Registry = 7,
     Task = 8,
     Privileges = 9,
+    NotInstalled = 10,
+    Download = 11,
+    Installer = 12,
 }
 
 impl Exit {
@@ -353,10 +358,12 @@ impl Exit {
             Exit::NotAdmin,
             Exit::BadRule,
             Exit::UnsafeLocation,
-            Exit::Copy,
             Exit::Registry,
             Exit::Task,
             Exit::Privileges,
+            Exit::NotInstalled,
+            Exit::Download,
+            Exit::Installer,
         ]
         .into_iter()
         .find(|e| *e as u32 == code)
@@ -368,11 +375,13 @@ impl Exit {
             Exit::Usage => "the helper didn't understand the request (version mismatch?)",
             Exit::NotAdmin => "the helper needs administrator rights for this",
             Exit::BadRule => "a rule was rejected by the helper's safety limits",
-            Exit::UnsafeLocation => "the helper's install folder can be changed by non-administrators, so it refused to install there",
-            Exit::Copy => "couldn't copy the helper into Program Files",
+            Exit::UnsafeLocation => "the helper's install folder can be changed by non-administrators, so it refused",
             Exit::Registry => "couldn't write the helper's settings to the registry",
             Exit::Task => "couldn't set up the helper's Task Scheduler task",
             Exit::Privileges => "couldn't reduce the helper's privileges, so it stopped",
+            Exit::NotInstalled => "this only works with the helper Affinity's installer puts in Program Files",
+            Exit::Download => "couldn't download the update, or it didn't pass its checks",
+            Exit::Installer => "couldn't start the downloaded installer",
         }
     }
 }

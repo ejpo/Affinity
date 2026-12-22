@@ -2,14 +2,19 @@
 //!
 //! Commands:
 //!   run                 what the SYSTEM task runs: apply the system rules
-//!   install             (administrator) copy to Program Files, register and start the task
-//!   uninstall           (administrator) stop and remove the task, settings and copy
+//!   install             (administrator) register and start the task
+//!   uninstall           (administrator) stop and remove the task and settings
 //!   set-rules RULE...   (administrator) replace the system rules
 //!   set-mode MODE       (administrator) with-app (only while Affinity runs) or always
+//!   update VERSION      (administrator) download that release's installer and run it
 //!
-//! Affinity runs `install`, `uninstall` and `set-rules` through a UAC prompt
-//! and reads the exit code (see `affinity_helper::Exit`). The UAC prompt's
-//! details show the exact command, including every rule.
+//! Affinity runs all but `run` through a UAC prompt and reads the exit code
+//! (see `affinity_helper::Exit`). The UAC prompt's details show the exact
+//! command, including every rule.
+//!
+//! `install`, `set-mode` and `update` only work from the copy in Program
+//! Files that Affinity's installer puts there. Anywhere else, whoever can
+//! change this file could swap it after the UAC prompt was approved.
 //!
 //! Every command logs what it did, and why it failed, to `helper.log` in the
 //! install folder (`Program Files\AffinityTool`): only administrators can
@@ -19,7 +24,7 @@
 
 mod run;
 mod sec;
-
+mod update;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -52,6 +57,7 @@ fn main() {
         "uninstall" => uninstall(),
         "set-rules" => set_rules(&args[1..]),
         "set-mode" => set_mode(args.get(1).map(String::as_str)),
+        "update" => update::update(args.get(1).map(String::as_str)),
         _ => Exit::Usage,
     };
     log::write(&format!("{command} finished: {} (exit {})", exit.message(), exit as i32));
@@ -79,50 +85,40 @@ fn fail(exit: Exit, what: &str, why: impl std::fmt::Display) -> Exit {
     exit
 }
 
+/// This exe's path, if it is the copy in Program Files and only
+/// administrators can change it, its folder or Program Files itself.
+/// Otherwise a refusal, already logged. The task runs that path as SYSTEM,
+/// so nothing else may ever be registered, and the helper never copies
+/// itself there: a file outside Program Files could be swapped between the
+/// UAC prompt and the copy.
+fn installed_exe() -> Result<PathBuf, Exit> {
+    let Some(pf) = affinity_helper::program_files() else {
+        return Err(fail(Exit::UnsafeLocation, "couldn't find Program Files", "SHGetKnownFolderPath failed"));
+    };
+    let dir = pf.join(affinity_helper::INSTALL_DIR);
+    let exe = dir.join(HELPER_EXE);
+    let me = std::env::current_exe().map(|p| path_str(&p)).unwrap_or_default();
+    if !same_path(&me, &path_str(&exe)) {
+        return Err(fail(Exit::NotInstalled, "refused", format!("running from {me}, not {}", exe.display())));
+    }
+    for checked in [&pf, &dir, &exe] {
+        if let Err(e) = sec::check_admin_only(checked) {
+            return Err(fail(Exit::UnsafeLocation, "unsafe install location", e));
+        }
+    }
+    Ok(exe)
+}
+
 fn install() -> Exit {
     if !sec::is_elevated() {
         return Exit::NotAdmin;
     }
-    let Some(pf) = affinity_helper::program_files() else {
-        return fail(Exit::Copy, "couldn't find Program Files", "SHGetKnownFolderPath failed");
+    let exe = match installed_exe() {
+        Ok(exe) => exe,
+        Err(exit) => return exit,
     };
-    let dir = pf.join(affinity_helper::INSTALL_DIR);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return fail(Exit::Copy, &format!("couldn't create {}", dir.display()), e);
-    }
-    // The task will run whatever is at this path as SYSTEM, so only
-    // administrators may be able to change it, its folder or the parent.
-    for checked in [&pf, &dir] {
-        if let Err(e) = sec::check_admin_only(checked) {
-            return fail(Exit::UnsafeLocation, "unsafe install location", e);
-        }
-    }
-    if log::file().is_none() {
-        log::set_file(dir.join(HELPER_LOG));
-    }
-    let dest = dir.join(HELPER_EXE);
-    let src = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => return fail(Exit::Copy, "couldn't find this exe", e),
-    };
-
-    // A running copy would keep the file locked.
+    // An older helper may still be running from before an update.
     task::stop();
-    if same_path(&path_str(&src), &path_str(&dest)) {
-        log::write("already running from the install folder; not copying");
-    } else {
-        let tmp = dir.join(format!("{HELPER_EXE}.new"));
-        let copied = retry(|| std::fs::copy(&src, &tmp).map(|_| ()).map_err(|e| e.to_string()))
-            .and_then(|()| retry(|| std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())));
-        if let Err(e) = copied {
-            let _ = std::fs::remove_file(&tmp);
-            return fail(Exit::Copy, &format!("couldn't copy {} to {}", src.display(), dest.display()), e);
-        }
-        log::write(&format!("copied to {}", dest.display()));
-    }
-    if let Err(e) = sec::check_admin_only(&dest) {
-        return fail(Exit::UnsafeLocation, "unsafe installed exe", e);
-    }
 
     // Keep the rules and the mode across updates; a first install, or a
     // helper from before modes existed, gets the default.
@@ -131,7 +127,7 @@ fn install() -> Exit {
     let wrote = reg::write_multi(reg::VALUE_RULES, &rules)
         .and_then(|_| reg::write_string(reg::VALUE_MODE, mode.as_str()))
         .and_then(|_| reg::write_string(reg::VALUE_VERSION, VERSION))
-        .and_then(|_| reg::write_string(reg::VALUE_EXE, &path_str(&dest)));
+        .and_then(|_| reg::write_string(reg::VALUE_EXE, &path_str(&exe)));
     if let Err(e) = wrote {
         return fail(Exit::Registry, &format!("couldn't write HKLM\\{}", reg::KEY), e);
     }
@@ -141,7 +137,7 @@ fn install() -> Exit {
         rules.len(),
         mode.as_str()
     ));
-    if let Err(e) = task::register(&dest, mode) {
+    if let Err(e) = task::register(&exe, mode) {
         return fail(Exit::Task, "couldn't register the task", e);
     }
     // Started now either way. With-app: Affinity is open (it ran this
@@ -162,13 +158,17 @@ fn set_mode(arg: Option<&str>) -> Exit {
     let Some(mode) = arg.and_then(Mode::parse) else {
         return fail(Exit::Usage, "set-mode needs with-app or always", arg.unwrap_or("nothing"));
     };
-    let Some(exe) = reg::read_string(reg::VALUE_EXE) else {
+    if reg::read_string(reg::VALUE_EXE).is_none() {
         return fail(Exit::Usage, "can't set the mode", "the helper isn't installed");
+    }
+    let exe = match installed_exe() {
+        Ok(exe) => exe,
+        Err(exit) => return exit,
     };
     if let Err(e) = reg::write_string(reg::VALUE_MODE, mode.as_str()) {
         return fail(Exit::Registry, "couldn't save the mode", e);
     }
-    if let Err(e) = task::register(Path::new(&exe), mode) {
+    if let Err(e) = task::register(&exe, mode) {
         return fail(Exit::Task, "couldn't re-register the task", e);
     }
     // Already running is fine (the task ignores a second start).
@@ -193,7 +193,8 @@ fn uninstall() -> Exit {
     }
     log::write("task and settings removed");
     // Remove the copy in Program Files, unless it belongs to an installed
-    // Affinity (the installer removes those).
+    // Affinity (the installer removes those). Only helpers turned on from
+    // a portable Affinity before 0.5.0 are on their own there.
     if let Some(exe) = installed {
         let dir = exe.parent().map(Path::to_path_buf);
         let part_of_install = dir.as_ref().is_some_and(|d| d.join("Affinity.exe").exists());

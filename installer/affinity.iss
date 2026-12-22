@@ -53,8 +53,8 @@ Filename: "{app}\Affinity.exe"; Description: "Start Affinity"; Flags: nowait pos
 ; After a one-click update from inside Affinity (silent, /UPDATE=1): start it
 ; again as the user. Affinity starts this installer through a UAC prompt, so
 ; Setup is elevated from the start and runasoriginaluser would start it
-; elevated too. Handing it to Explorer, which already runs as the logged-on
-; user, starts it unelevated. (Letting Setup elevate itself instead would put
+; elevated too, which Affinity refuses. Handing it to Explorer, which already
+; runs as the logged-on user, starts it unelevated. (Letting Setup elevate itself instead would put
 ; an unelevated copy in the user's temp folder in charge of what gets
 ; elevated, after the hash check.) postinstall, so it runs last, after the
 ; system helper (if on) is set up again.
@@ -67,6 +67,8 @@ Filename: "{app}\affinity-helper.exe"; Parameters: "uninstall"; Flags: runhidden
 [UninstallDelete]
 ; The system helper's log (helper.log, helper.old.log), written next to it.
 Type: files; Name: "{app}\helper*.log"
+; Where the helper downloads updates to (UPDATE_DIR in helper/src/lib.rs).
+Type: filesandordirs; Name: "{app}\update"
 
 [Code]
 const

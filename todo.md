@@ -110,8 +110,7 @@ Open:
 - [ ] **Relaunch Affinity as the user after an auto-update, not as
   administrator.** Fixed in the installer; tick it off after the next real
   update.
-  - **Why it happened:** `run_installer` (`src/update.rs`) starts Setup
-    through a UAC prompt, so Setup is elevated from its first instant and
+  - **Why it happened:** Affinity starts Setup already elevated, so
     `runasoriginaluser` has no unelevated user to go back to.
   - **Fix:** after an update, the installer hands the restart to Explorer
     (`{win}\explorer.exe "{app}\Affinity.exe"`), which already runs as the
@@ -120,6 +119,8 @@ Open:
   - **Not done:** letting Setup elevate itself. An unelevated copy in the
     user's temp folder would then choose what gets elevated, after the
     hash check.
+  - **0.5.0 goes further:** Affinity refuses to run as administrator at
+    all, so a wrong relaunch would show a message instead.
   - **Test:** after the next auto-update, Affinity runs unelevated (no
     Administrator badge, the About panel's privilege list as normal), and
     the helper still starts without a prompt.

@@ -65,11 +65,9 @@
 - **Single instance:** launching the exe again brings up the copy that's already running instead of starting a second one.
 
 ### System helper (optional, off by default)
-Services such as `audiodg.exe` (the Windows audio engine, run by LOCAL SERVICE) refuse changes from other programs, even ones run as administrator. Windows only lets a process with `SeDebugPrivilege` change them. Affinity itself never runs elevated, so for those processes there's an optional helper:
+Services such as `audiodg.exe` (the Windows audio engine, run by LOCAL SERVICE) refuse changes from other programs, even ones run as administrator. Windows only lets a process with `SeDebugPrivilege` change them. Affinity itself never runs elevated, so for those processes there's an optional helper. It needs the installed version of Affinity; the portable one doesn't include it.
 
-- **Turning it on:** tick **System helper** under *System rules*. A UAC prompt asks for administrator approval. On approval:
-  - `affinity-helper.exe` is copied into `C:\Program Files\AffinityTool`;
-  - a Task Scheduler task, *AffinityTool system helper*, is registered to run it as SYSTEM from boot.
+- **Turning it on:** tick **System helper** under *System rules*. A UAC prompt asks for administrator approval. On approval, a Task Scheduler task, *AffinityTool system helper*, is registered to run `C:\Program Files\AffinityTool\affinity-helper.exe` as SYSTEM.
 - **Using it:** select a process Affinity can't change and press **Apply as system rule**. Each new or removed system rule asks for administrator approval; the prompt's details show the exact rule. The helper applies it within a few seconds, and again every time that program starts, before anyone logs on.
 - **Disabling or removing a system rule** (right-click, the details pane, or ✕) also asks for administrator approval. The helper then puts back the processes the rule changed, with the same reset as saved rules; a Realtime original goes back as Normal, since the helper never sets Realtime. A disabled system rule stays in the list, marked *Disabled*.
 - **Keeping it applied:** every 2 seconds the helper checks that each process it changed still matches its rule, and puts it back if something else (another tool, Task Manager) has changed it. Each correction is logged. If a process is changed back more than 5 times in a minute, the helper stops correcting it and marks the rule *Failed: something else keeps changing it*, so two tools never fight forever. While a system rule exists, changing that process by hand is undone within 2 seconds; edit or remove the rule instead.
@@ -77,7 +75,7 @@ Services such as `audiodg.exe` (the Windows audio engine, run by LOCAL SERVICE) 
   - Starting the task needs no UAC prompt: in this mode the task lets logged-on users *run* it, and nothing more. Running it only ever starts the fixed helper in Program Files, which applies the rules administrators approved.
   - Affinity tells the helper it's running by holding `Global\AffinityTool.Running` open. Anything could create that object, but it can only keep the helper running, never make it do anything else.
 - **At startup:** no UAC prompt in either mode. *Start with Windows* starts Affinity as a standard program, which starts the helper (or it's already running from boot). Administrator approval is only needed to turn the helper on or off, change when it runs, or add, change or remove a system rule.
-- **Turning it off:** untick the box (one more UAC prompt). This removes the task, the system rules and the copied exe.
+- **Turning it off:** untick the box (one more UAC prompt). This removes the task and the system rules.
 - **Status:** the *System rules* list shows whether the helper is running, and for each rule whether it was applied, is waiting for the program to start, or failed and why.
 
 ### Logs
@@ -87,7 +85,7 @@ Services such as `audiodg.exe` (the Windows audio engine, run by LOCAL SERVICE) 
 Each log is moved to `*.old.log` once it passes 512 KB, so together they never take more than about 2 MB.
 
 How it's kept small and hard to misuse:
-- **A separate, tiny program.** The helper is a ~370 KB exe with no user interface and no third-party code beyond Microsoft's `windows` crate. The GPUI app is never elevated.
+- **A separate, tiny program.** The helper is a ~500 KB exe with no user interface and no third-party code beyond Microsoft's `windows` crate. The GPUI app is never elevated.
 - **Fewest privileges.** Before doing anything else, it permanently removes every privilege except two: `SeDebugPrivilege`, which it switches on only for the single call that opens a target process and off again straight after, and `SeChangeNotifyPrivilege`, which Windows requires. If either step fails, it exits. Task Scheduler can't restrict a SYSTEM task's privileges itself; it only allows that for LOCAL SERVICE and NETWORK SERVICE tasks.
 - **Limited access to targets.** Opened processes only ever get the right to set and query affinity and priority, never to read or write memory, inject code or start threads.
 - **Input only administrators can change.** Rules live in `HKLM\SOFTWARE\AffinityTool`, which standard users can read but not write. Nothing a standard program writes (`%APPDATA%`, files, the clipboard) can steer the helper, and there's no pipe or socket to talk to it.
@@ -99,15 +97,17 @@ How it's kept small and hard to misuse:
   - **At least one CPU core.**
   - **Never touches core Windows processes:** `csrss`, `lsass`, `wininit`, `winlogon`, `services`, `smss`, `dwm` and similar, nor the helper itself.
   - **Protected processes:** Windows blocks protected processes (PPL, such as Defender) anyway.
-- **Install location checks.** It installs only into Program Files, found through Windows' known-folder API rather than environment variables. It refuses to register the task if anyone but SYSTEM, Administrators or TrustedInstaller could change the exe, its folder or Program Files itself.
+- **Install location checks.** The helper only sets itself up from the copy the installer put in Program Files, found through Windows' known-folder API rather than environment variables. It never copies itself there from anywhere else: a file in a folder you can write to could be swapped by malware while the UAC prompt is open. It also refuses to register the task if anyone but SYSTEM, Administrators or TrustedInstaller could change the exe, its folder or Program Files itself.
 - **DLL hijacking blocked.** Its DLL imports resolve from System32 only (`/DEPENDENTLOADFLAG`, plus `SetDefaultDllDirectories`), so DLLs placed next to it are never loaded.
 
-Affinity itself also removes every privilege except `SeIncreaseBasePriorityPrivilege` (Realtime priority) and `SeChangeNotifyPrivilege` at startup. That matters if someone runs it as administrator anyway. *About Affinity* lists the privileges it holds.
+Affinity itself also removes every privilege except `SeIncreaseBasePriorityPrivilege` (Realtime priority) and `SeChangeNotifyPrivilege` at startup. *About Affinity* lists the privileges it holds.
+
+**Affinity doesn't run as administrator:** started that way, it says so and exits. It reads and writes its settings and log in your user folders, which any program of yours can redirect, so an elevated Affinity could be tricked into writing to protected files. With UAC turned off, every program is elevated, so it runs anyway.
 
 ### Updates (off until you say yes)
 - **Asked once:** the first time Affinity opens, a bar asks whether to check for updates once a day. The setting is saved as off straight away (`update_check` in `config.json`), so the question doesn't come back even if you ignore it, and Affinity never contacts GitHub by itself unless you turn it on. **Check for updates daily**, in the ☰ menu and the tray menu, changes it; **☰ → Check for updates** checks once, now.
 - **The check** asks GitHub's API for the latest release of this repository. It sends a plain request with a generic `AffinityTool-updater/<version>` user agent, and nothing about you or the PC.
-- **Installing:** when a newer version is out, a bar offers **Install update**. Affinity downloads the new installer, checks its SHA-256 against the release's `SHA256SUMS.txt`, locks the file so it can't be swapped, checks it again, and runs it: one UAC prompt, a silent install, and Affinity starts again. The system helper, if it's on, is set up again with the new version. Portable copies get a **Download** link to the release page instead.
+- **Installing:** when a newer version is out, a bar offers **Install update**. After one UAC prompt, the helper in Program Files downloads the new installer, checks its SHA-256 against the release's `SHA256SUMS.txt`, saves it in a folder only administrators can change (`C:\Program Files\AffinityTool\update`) and runs it silently, and Affinity starts again. Affinity passes the helper only a version number, which must be newer than the installed one, so no other program can choose what gets installed or swap it along the way. This works whether or not the system helper is turned on. The system helper, if it's on, is set up again with the new version. Portable copies get a **Download** link to the release page instead.
 - **Pinned TLS:** every connection (the API, the download link and the host it redirects to) must chain to one of a few certificate authority keys built into Affinity: Sectigo/USERTrust, Let's Encrypt (ISRG) and DigiCert, the CAs GitHub uses now or has used. A certificate from a root added on this PC, such as TLS inspection or malware, or from any other CA, is refused before anything is read or any redirect followed, with no fallback. If GitHub moves to a CA outside that set, updating stops working until you install a newer Affinity by hand.
 - **Not code-signed:** releases aren't Authenticode-signed, so the checksum list comes from the same release as the installer. The pins make sure both come from GitHub.
 
@@ -133,14 +133,14 @@ Measured on the release build (Windows 11, Ryzen 7 7800X3D, 16 logical cores, ab
 
 - Windows 10 or 11, x64.
 - A GPU with Direct3D 11 support (any GPU from the last decade).
-- Administrator rights only to turn on the system helper and change system rules, or to use Realtime priority.
+- Administrator rights only to install and update Affinity, turn on the system helper and change system rules. Affinity itself runs without them, so Windows turns Realtime priority into High (unless UAC is off).
 
 ## Download
 
 Prebuilt releases are on the [Releases page](https://github.com/ejpo/Affinity/releases), with SHA-256 checksums:
 
 - **`Affinity-vX-setup.exe`:** an installer. It puts Affinity in `C:\Program Files\AffinityTool`, adds a Start menu entry and an uninstaller, and the uninstaller also removes the system helper if it's on. Installing needs administrator rights.
-- **`Affinity-vX-windows-x64-portable.zip`:** nothing to install. Unzip anywhere and run `Affinity.exe`. Keep `affinity-helper.exe` next to it if you want the system helper; turning that on still copies the helper into Program Files, because a SYSTEM task must never run an exe that standard users can replace.
+- **`Affinity-vX-windows-x64-portable.zip`:** nothing to install. Unzip anywhere and run `Affinity.exe`. It leaves out the system helper, which runs as SYSTEM and so has to come from Program Files; use the installer if you want it.
 
 Neither is code-signed, so Windows SmartScreen may say "Windows protected your PC" the first time. Choose **More info → Run anyway**. To check a download first, compare its hash with `SHA256SUMS.txt`:
 
@@ -208,11 +208,13 @@ Each push to `main` builds again and publishes a release tagged with the version
 | `src/config.rs` | Saved rules (`config.json`) and the Start with Windows setting |
 | `src/tray.rs` | Tray icon and its context menu |
 | `src/win.rs` | Hide and show the window, single-instance guard, foreground window and power source, privileges, running the helper through UAC |
-| `src/update.rs` | Update check and download over WinHTTP with pinned TLS, SHA-256 checks, running the installer |
+| `src/update.rs` | Update check: asks GitHub for the latest version |
 | `src/about.rs` | About panel and the third-party license parser |
 | `build.rs` | Embeds the icon and version resource, and records the rustc and GPUI versions for the About panel |
 | `helper/src/lib.rs`, `helper/src/reg.rs` | Shared with the app: system-rule format and limits, registry layout, helper status |
-| `helper/src/main.rs` | The helper's commands: `run`, `install`, `uninstall`, `set-rules`, `set-mode` |
+| `helper/src/download.rs` | Shared with the app: downloads from GitHub over WinHTTP with pinned TLS, SHA-256 checks |
+| `helper/src/main.rs` | The helper's commands: `run`, `install`, `uninstall`, `set-rules`, `set-mode`, `update` |
+| `helper/src/update.rs` | The `update` command: download, check and run a newer installer |
 | `helper/src/run.rs` | The helper's enforcement loop |
 | `helper/src/sec.rs` | Privilege removal, the SeDebugPrivilege window, integrity and folder-permission checks |
 | `helper/src/task.rs` | The helper's Task Scheduler task |

@@ -341,10 +341,6 @@ struct AffinityApp {
     helper: sys::HelperState,
     /// A UAC prompt, or the helper command it started, is in progress.
     helper_busy: bool,
-    /// The helper next to Affinity.exe differs from the installed one (a
-    /// newer or rebuilt Affinity): offer to update it. Checked at startup
-    /// and after each helper command, not every pass.
-    helper_outdated: bool,
     /// With the helper set to run only while Affinity runs: when Affinity
     /// last started its task, and the error if that failed.
     helper_start: Option<(std::time::Instant, Option<String>)>,
@@ -508,7 +504,6 @@ impl AffinityApp {
             autostart,
             helper: sys::HelperState::read(),
             helper_busy: false,
-            helper_outdated: false,
             helper_start: None,
             notes: Notes::default(),
             system_applied: None,
@@ -1114,7 +1109,7 @@ impl AffinityApp {
                 this.update_busy = false;
                 this.config.last_update_check = Self::now_secs();
                 let _ = this.config.save();
-                let current = update::current_version();
+                let current = sys::download::current_version();
                 match result {
                     Ok(r) if r.version > current => {
                         sys::log::write(&format!("update available: {}", r.tag));
@@ -1152,8 +1147,9 @@ impl AffinityApp {
             && sys::install_dir().is_some_and(|d| sys::same_path(&d.display().to_string(), &dir.display().to_string()))
     }
 
-    /// Download the new installer, check it against SHA256SUMS.txt and run
-    /// it (one UAC prompt). Affinity quits so its files can be replaced; the
+    /// Have the installed helper download the new installer, check it and
+    /// run it (one UAC prompt; see the helper's `update.rs`). Only a version
+    /// number is passed. Affinity quits so its files can be replaced; the
     /// installer starts it again.
     fn install_update(&mut self, cx: &mut Context<Self>) {
         let Some(release) = self.update.clone() else { return };
@@ -1161,33 +1157,34 @@ impl AffinityApp {
             self.open_release_page(cx);
             return;
         }
-        if self.update_busy {
+        if self.update_busy || self.helper_busy {
             return;
         }
+        let Some(exe) = Self::installed_helper() else {
+            self.set_status(format!("Couldn't update: {} is missing. Run the new installer by hand.", sys::HELPER_EXE), true);
+            cx.notify();
+            return;
+        };
         self.update_busy = true;
-        sys::log::write(&format!("downloading the {} installer", release.tag));
+        let (a, b, c) = release.version;
+        let args = vec!["update".to_string(), format!("{a}.{b}.{c}")];
+        sys::log::write(&format!("running {} {} through UAC", exe.display(), args.join(" ")));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let (path, hash) = update::download_installer(&release)?;
-                    sys::log::write(&format!("installer saved to {} and matches SHA256SUMS.txt ({hash})", path.display()));
-                    update::run_installer(&path, &hash)
-                })
-                .await;
+            let result = cx.background_executor().spawn(async move { win::run_elevated(&exe, &args) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.update_busy = false;
                 match result {
-                    Ok(true) => {
+                    Ok(Some(0)) => {
                         sys::log::write("installer started; quitting so it can replace Affinity");
                         this.quit(cx);
                         return;
                     }
-                    Ok(false) => {
+                    Ok(None) => {
                         sys::log::write("update cancelled at the UAC prompt");
                         this.set_status("Update cancelled", false);
                     }
+                    Ok(Some(code)) => this.set_status(format!("Couldn't update: {}", Self::helper_error(code)), true),
                     Err(e) => this.set_status(format!("Couldn't update: {e}"), true),
                 }
                 cx.notify();
@@ -1247,35 +1244,28 @@ impl AffinityApp {
     //
     // Affinity itself never runs elevated. Everything that needs
     // administrator rights is a helper command run through a UAC prompt:
-    // install, uninstall and set-rules. The UAC prompt's details show the
-    // exact command, including every rule.
+    // install, uninstall, set-rules, set-mode and update. The UAC prompt's
+    // details show the exact command, including every rule. It's always the
+    // helper in Program Files, never a copy somewhere a standard program
+    // could swap it while the prompt is open.
 
-    /// The helper exe shipped next to Affinity.exe (installer and portable zip).
-    fn bundled_helper() -> Option<PathBuf> {
-        let exe = std::env::current_exe().ok()?.parent()?.join(sys::HELPER_EXE);
-        exe.exists().then_some(exe)
+    /// The helper exe in Program Files, where Affinity's installer puts it.
+    fn installed_helper() -> Option<PathBuf> {
+        sys::install_dir().map(|d| d.join(sys::HELPER_EXE)).filter(|p| p.is_file())
     }
 
-    /// True when the installed helper isn't byte-for-byte the one next to
-    /// Affinity.exe. Compares contents, not version numbers, so a rebuild
-    /// with the same version counts too. Both files are about 400 KB.
-    fn helper_differs(installed: Option<&str>) -> bool {
-        let (Some(bundled), Some(installed)) = (Self::bundled_helper(), installed) else { return false };
-        if sys::same_path(&bundled.display().to_string(), installed) {
-            return false; // the installer's copy: they're the same file
-        }
-        match (std::fs::read(&bundled), std::fs::read(installed)) {
-            (Ok(a), Ok(b)) => a != b,
-            _ => false,
-        }
+    /// Why a helper command failed, and where to read more.
+    fn helper_error(code: u32) -> String {
+        format!(
+            "{}. Details: {}",
+            sys::Exit::from_code(code).map_or("failed unexpectedly", sys::Exit::message),
+            sys::install_dir()
+                .map_or_else(|| sys::HELPER_LOG.to_string(), |d| d.join(sys::HELPER_LOG).display().to_string()),
+        )
     }
 
     fn refresh_helper(&mut self) {
         self.helper = sys::HelperState::read();
-        self.helper_outdated = self.helper.installed && Self::helper_differs(self.helper.exe.as_deref());
-        if self.helper_outdated {
-            sys::log::write("the installed system helper differs from the one next to Affinity.exe");
-        }
     }
 
     /// With the helper set to run only while Affinity runs, start its task
@@ -1318,17 +1308,17 @@ impl AffinityApp {
         self.run_helper(PathBuf::from(exe), vec!["set-mode".into(), mode.as_str().into()], done, cx);
     }
 
-    /// Install the helper next to Affinity.exe over the installed one,
-    /// keeping the system rules.
+    /// Set up the helper in Program Files again, keeping the system rules.
+    /// The installer does this itself; this is for when that failed.
     fn update_helper(&mut self, cx: &mut Context<Self>) {
-        let Some(exe) = Self::bundled_helper() else { return };
+        let Some(exe) = Self::installed_helper() else { return };
         self.run_helper(exe, vec!["install".into()], "System helper updated. Your system rules are kept.", cx);
     }
 
     /// Run a helper command through a UAC prompt, off the UI thread, then
     /// re-read the helper's state and report.
     fn run_helper(&mut self, exe: PathBuf, args: Vec<String>, done: &'static str, cx: &mut Context<Self>) {
-        if self.helper_busy {
+        if self.helper_busy || self.update_busy {
             return;
         }
         self.helper_busy = true;
@@ -1351,17 +1341,7 @@ impl AffinityApp {
                 match result {
                     Ok(None) => this.set_status("Cancelled at the administrator prompt", false),
                     Ok(Some(0)) => this.set_status(done, false),
-                    Ok(Some(code)) => this.set_status(
-                        format!(
-                            "System helper: {}. Details: {}",
-                            sys::Exit::from_code(code).map_or("failed unexpectedly", sys::Exit::message),
-                            sys::install_dir().map_or_else(
-                                || sys::HELPER_LOG.to_string(),
-                                |d| d.join(sys::HELPER_LOG).display().to_string()
-                            ),
-                        ),
-                        true,
-                    ),
+                    Ok(Some(code)) => this.set_status(format!("System helper: {}", Self::helper_error(code)), true),
                     Err(e) => this.set_status(format!("Couldn't start the system helper: {e}"), true),
                 }
                 cx.notify();
@@ -1372,16 +1352,14 @@ impl AffinityApp {
 
     fn toggle_helper(&mut self, cx: &mut Context<Self>) {
         if self.helper.installed {
-            let exe = Self::bundled_helper().or_else(|| self.helper.exe.as_ref().map(PathBuf::from));
-            let Some(exe) = exe else { return };
+            // The registered path is in a key only administrators can change.
+            let Some(exe) = self.helper.exe.as_ref().map(PathBuf::from) else { return };
             self.run_helper(exe, vec!["uninstall".into()], "System helper removed, with its system rules", cx);
         } else {
-            let Some(exe) = Self::bundled_helper() else {
+            let Some(exe) = Self::installed_helper() else {
                 self.set_status(
-                    format!(
-                        "{} isn't next to Affinity.exe. The installer and the portable zip include it.",
-                        sys::HELPER_EXE
-                    ),
+                    "The system helper needs the installed version of Affinity: it runs as SYSTEM, so it has to come \
+                     from Program Files. Get the installer from the Releases page.",
                     true,
                 );
                 cx.notify();
@@ -2317,7 +2295,7 @@ impl AffinityApp {
         let release = self.update.as_ref()?;
         let installed = Self::installed_copy();
         let text = if self.update_busy {
-            format!("Downloading Affinity {} and checking it against the release's SHA-256 list…", release.tag)
+            format!("Updating to Affinity {}: approve the prompt, then it's downloaded, checked and installed…", release.tag)
         } else {
             format!("Affinity {} is available. You have v{}.", release.tag, env!("CARGO_PKG_VERSION"))
         };
@@ -3094,7 +3072,11 @@ impl AffinityApp {
                             div()
                                 .text_xs()
                                 .text_color(rgb(WARN))
-                                .child("Realtime needs admin rights; otherwise Windows uses High. It can starve the system."),
+                                .child(if self.elevated {
+                                    "Realtime can starve the rest of the system."
+                                } else {
+                                    "Windows only allows Realtime with admin rights, which Affinity runs without, so it uses High."
+                                }),
                         )
                     })
                     .child(if self.selected_writable {
@@ -3251,14 +3233,14 @@ impl AffinityApp {
             );
             let mut col = div().flex().flex_col().gap_1().child(state).child(mode_toggle).child(mode_note);
             let version_differs = self.helper.version.as_deref() != Some(sys::VERSION);
-            if (self.helper_outdated || version_differs) && !self.helper_busy {
-                let text = if version_differs {
-                    format!("The helper is v{version} and Affinity is v{}.", sys::VERSION)
-                } else {
-                    "The installed helper differs from the one that came with this Affinity.".to_string()
-                };
+            if version_differs && !self.helper_busy {
+                let own = Self::installed_copy();
+                let mut text = format!("The helper is v{version} and Affinity is v{}.", sys::VERSION);
+                if !own {
+                    text += " The installer updates both.";
+                }
                 col = col.child(note(text, WARN));
-                if Self::bundled_helper().is_some() {
+                if own {
                     col = col.child(
                         div().flex().child(
                             button("update-helper", "Update helper", false, cx.listener(|this, _, _, cx| this.update_helper(cx)))
@@ -3794,8 +3776,19 @@ fn checkbox(
 }
 
 fn main() {
-    // Least privilege: keep only what changing priorities needs. Matters if
-    // someone runs Affinity as administrator, where the token carries
+    // Before anything else, the log included: an elevated Affinity would
+    // write its log and settings in folders any program of this user can
+    // redirect, so those writes could be steered into protected files.
+    if win::run_as_administrator() {
+        win::show_message(
+            "Affinity doesn't run as administrator, so that other programs can't misuse its rights.\n\n\
+             Start it normally instead. For services and other protected programs, turn on the system helper \
+             in Affinity.",
+        );
+        return;
+    }
+    // Least privilege: keep only what changing priorities needs. Matters
+    // with UAC off, where every program is elevated and the token carries
     // SeDebugPrivilege and friends. (Services are the helper's job.)
     if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
         sys::log::set_file(PathBuf::from(dir).join("AffinityTool").join("app.log"));
