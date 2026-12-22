@@ -2,6 +2,7 @@
 
 mod about;
 mod config;
+mod family;
 mod load;
 mod proc;
 mod rules;
@@ -17,13 +18,14 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnyWindowHandle, App, Bounds, Context, Div, ElementInputHandler, EntityInputHandler, FocusHandle, Hsla,
     KeyDownEvent, MouseButton, MouseMoveEvent, Pixels, Point, ScrollHandle, SharedString, Stateful, TitlebarOptions,
-    UTF16Selection, UniformListScrollHandle, Window,
+    ScrollStrategy, UTF16Selection, UniformListScrollHandle, Window,
     WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, rgba, size, uniform_list,
 };
 
 use affinity_helper as sys;
 use about::AboutTab;
 use config::{Config, Front, Power, Rule};
+use family::Family;
 use proc::{ApplyError, Priority, ProcInfo, format_mask};
 use rules::{ProcKey, Target};
 use tray::{RuleLine, Tray, TrayCmd};
@@ -200,9 +202,11 @@ struct Status {
 /// The right-click menu on a process, a saved rule or a system rule: the
 /// saved rule it.s for (`key`), the system rule (`system`, by path), what to
 /// call it, and where it opened. Both are `None` for a process without rules.
+/// `parent` is the process a child process got its saved rule from.
 struct RuleMenu {
     key: Option<String>,
     system: Option<String>,
+    parent: Option<ProcKey>,
     name: String,
     at: Point<Pixels>,
 }
@@ -272,6 +276,8 @@ struct AffinityApp {
     edit_front: (Option<usize>, Option<Priority>),
     /// Rule editor: the rule's power condition.
     edit_power: Power,
+    /// Rule editor: also apply to child processes.
+    edit_children: bool,
     /// Full exe path of the selected process, if Windows reveals it.
     selected_path: Option<String>,
     /// Whether Affinity itself may change the selected process.
@@ -283,6 +289,12 @@ struct AffinityApp {
     /// The key of the rule matching each running process, by PID, whether
     /// or not rules are on.
     matches: HashMap<u32, String>,
+    /// The ones in `matches` with no rule of their own, which got it from
+    /// the program that started them: that program's process, by their PID.
+    /// It may have exited.
+    from_parent: HashMap<u32, ProcKey>,
+    /// Which process started which.
+    family: Family,
     /// The key of the rule whose program is in the foreground, if any.
     front_rule: Option<String>,
     /// The PC runs on battery, as of the last pass.
@@ -443,11 +455,14 @@ impl AffinityApp {
             edit_normal: (system_mask, None),
             edit_front: (None, None),
             edit_power: Power::Always,
+            edit_children: false,
             selected_path: None,
             selected_writable: true,
             config,
             managed: HashMap::new(),
             matches: HashMap::new(),
+            from_parent: HashMap::new(),
+            family: Family::default(),
             front_rule: None,
             on_battery: false,
             poll_started: Instant::now(),
@@ -617,13 +632,29 @@ impl AffinityApp {
     /// process in line. Returns the processes a rule was newly applied to.
     fn enforce_on(&mut self, procs: &mut [ProcInfo]) -> Vec<NewlyApplied> {
         self.matches.clear();
+        self.from_parent.clear();
+        self.family.update(procs);
         for p in procs.iter() {
             let path = if rules::wants_path(&self.config.rules, &p.name) {
                 self.paths.entry(key_of(p)).or_insert_with(|| proc::image_path(p.pid)).clone()
             } else {
                 None
             };
+            if let Some(path) = &path {
+                self.family.set_path(key_of(p), path);
+            }
             if let Some(r) = rules::find(&self.config.rules, &p.name, path.as_deref()) {
+                self.matches.insert(p.pid, r.key());
+            }
+        }
+        // A process without a rule of its own can get one from what started
+        // it. Only now, because that needs every path recorded.
+        for p in procs.iter() {
+            if self.matches.contains_key(&p.pid) {
+                continue;
+            }
+            if let Some((parent, r)) = self.family.rule_from_parent(key_of(p), &self.config.rules) {
+                self.from_parent.insert(p.pid, parent);
                 self.matches.insert(p.pid, r.key());
             }
         }
@@ -763,11 +794,15 @@ impl AffinityApp {
         let what = describe(target.affinity, target.priority, self.system_mask);
         let (state, original) = match proc::apply(p.pid, change.affinity, change.priority) {
             Ok(()) => {
-                sys::log::write(&format!("rule applied: {} (pid {}): {what}", p.name, p.pid));
-                if earlier.is_none() {
+                // Child processes come and go too often to announce.
+                let child = self.from_parent.contains_key(&p.pid);
+                let via = if child { format!(", child process of {}", rule.exe) } else { String::new() };
+                sys::log::write(&format!("rule applied: {} (pid {}{via}): {what}", p.name, p.pid));
+                if earlier.is_none() && !child {
                     applied_now.push(NewlyApplied { key, exe: p.name.clone(), text: format!("{}: {what}", p.name) });
                 }
-                let original = earlier.flatten().unwrap_or((p.affinity, p.priority));
+                let original =
+                    earlier.flatten().unwrap_or_else(|| rules::before(&rule, p.affinity, p.priority, self.system_mask));
                 p.affinity = change.affinity.or(p.affinity);
                 p.priority = change.priority.or(p.priority);
                 (Hold::Applied, Some(original))
@@ -1446,6 +1481,25 @@ impl AffinityApp {
         cx.notify();
     }
 
+    /// Select a running process and scroll the list to it, clearing whatever
+    /// hides it there.
+    fn go_to_process(&mut self, key: ProcKey, cx: &mut Context<Self>) {
+        let Some(ix) = self.procs.iter().position(|p| key_of(p) == key) else { return };
+        if !self.visible.contains(&ix) {
+            self.filter.clear();
+            self.marked = None;
+            self.refilter();
+        }
+        if !self.visible.contains(&ix) {
+            self.rules_only = false;
+            self.refilter();
+        }
+        self.select(ix, cx);
+        if let Some(row) = self.visible.iter().position(|&i| i == ix) {
+            self.list_scroll.scroll_to_item(row, ScrollStrategy::Center);
+        }
+    }
+
     fn set_status(&mut self, text: impl Into<SharedString>, error: bool) {
         let text = text.into();
         if error {
@@ -1503,12 +1557,13 @@ impl AffinityApp {
             priority: self.edit_priority,
             front: None,
             power: Power::Always,
+            children: false,
             enabled: true,
         };
         // Conditions are set in the rule editor; saving over a rule from
         // here keeps the ones it has.
         if let Some(old) = self.config.rule(&rule.key()) {
-            (rule.front, rule.power) = (old.front, old.power);
+            (rule.front, rule.power, rule.children) = (old.front, old.power, old.children);
         }
         if self.config.rules_enabled {
             // Turning rules off later restores what it had before any rule.
@@ -1534,6 +1589,7 @@ impl AffinityApp {
             );
         }
         self.matches.insert(pid, rule.key());
+        self.from_parent.remove(&pid);
         let label = rule.label().to_string();
         let waiting = rule.power.summary().filter(|_| !rule.power.met(self.on_battery));
         self.config.upsert(rule);
@@ -1564,6 +1620,7 @@ impl AffinityApp {
         let front = rule.front.unwrap_or(Front { affinity: None, priority: None });
         self.edit_front = (front.affinity.map(|m| m as usize & self.system_mask).filter(|m| *m != 0), front.priority);
         self.edit_power = rule.power;
+        self.edit_children = rule.children;
         self.edit_in_front = false;
         // Opened from a process's details (or its right-click menu): go back
         // to it afterwards.
@@ -1603,7 +1660,11 @@ impl AffinityApp {
             .edit_return
             .take()
             .and_then(|pid| running(&pid))
-            .or_else(|| self.matches.iter().filter(|(_, k)| **k == key).map(|(pid, _)| *pid).min().and_then(|pid| running(&pid)));
+            .or_else(|| {
+                // The program itself rather than one of its children.
+                let matching = self.matches.iter().filter(|(_, k)| **k == key).map(|(pid, _)| *pid);
+                matching.min_by_key(|pid| (self.from_parent.contains_key(pid), *pid)).and_then(|pid| running(&pid))
+            });
         match ix {
             Some(ix) => self.select(ix, cx),
             None => {
@@ -1631,6 +1692,7 @@ impl AffinityApp {
         let front = Front { affinity: front_mask.filter(|m| *m != self.edit_mask).map(|m| m as u64), priority: front_priority };
         rule.front = Some(front).filter(|f| f.affinity.is_some() || f.priority.is_some());
         rule.power = self.edit_power;
+        rule.children = self.edit_children;
         let label = rule.label().to_string();
         self.config.upsert(rule);
         let saved = self.config.save();
@@ -1686,12 +1748,13 @@ impl AffinityApp {
         &mut self,
         key: Option<String>,
         system: Option<String>,
+        parent: Option<ProcKey>,
         name: String,
         at: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
         self.menu_open = false;
-        self.rule_menu = Some(RuleMenu { key, system, name, at });
+        self.rule_menu = Some(RuleMenu { key, system, parent, name, at });
         cx.notify();
     }
 
@@ -1717,7 +1780,7 @@ impl AffinityApp {
         };
 
         const W: f32 = 210.;
-        const H: f32 = 230.;
+        const H: f32 = 270.;
         let view = window.viewport_size();
         let x = menu.at.x.min(view.width - px(W + 4.)).max(px(4.));
         let y = menu.at.y.min(view.height - px(H)).max(px(4.));
@@ -1746,6 +1809,31 @@ impl AffinityApp {
         if let (Some(rule), Some(key)) = (rule, menu.key.clone()) {
             let on = rule.enabled;
             let (edit_key, toggle_key, remove_key) = (key.clone(), key.clone(), key);
+            // A child process: the way to the process its rule comes from.
+            if let Some(parent) = menu.parent {
+                body = if self.procs.iter().any(|p| key_of(p) == parent) {
+                    body.child(
+                        item("rm-parent", "Go to")
+                            .flex()
+                            .gap_1()
+                            .child(div().min_w(px(0.)).truncate().child(rule.exe.clone()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                close(this, cx);
+                                this.go_to_process(parent, cx);
+                            })),
+                    )
+                } else {
+                    body.child(
+                        div()
+                            .px_3()
+                            .py(px(7.))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("Rule from {}, which has closed", rule.exe)),
+                    )
+                }
+                .child(separator());
+            }
             body = body
                 .child(item("rm-edit", "Edit rule").on_click(cx.listener(move |this, _, _, cx| {
                     close(this, cx);
@@ -2184,6 +2272,7 @@ impl AffinityApp {
                         let p = &this.procs[ix];
                         let is_sel = selected_pid == Some(p.pid);
                         let rule_key = this.matches.get(&p.pid).cloned();
+                        let parent = this.from_parent.get(&p.pid).copied();
                         // The pill for a saved rule that matches: whether it
                         // applies right now, and why not or how.
                         let rule_pill = rule_key.as_deref().and_then(|k| this.config.rule(k)).map(|r| {
@@ -2197,6 +2286,7 @@ impl AffinityApp {
                                 _ if !r.enabled => (false, "rule · disabled".to_string()),
                                 Some(when) => (false, format!("rule · {when}")),
                                 None if in_front => (true, "rule · in front".into()),
+                                None if this.from_parent.contains_key(&p.pid) => (true, format!("rule · via {}", r.exe)),
                                 None => (true, "rule".into()),
                             }
                         });
@@ -2239,7 +2329,7 @@ impl AffinityApp {
                                     cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                         this.select(ix, cx);
                                         let system = this.selected_system_rule().map(|r| r.path.clone());
-                                        this.open_rule_menu(rule_key.clone(), system, name.clone(), ev.position, cx);
+                                        this.open_rule_menu(rule_key.clone(), system, parent, name.clone(), ev.position, cx);
                                     })
                                 })
                                 .child(
@@ -2582,7 +2672,12 @@ impl AffinityApp {
     fn render_rule_editor(&self, panel: Stateful<Div>, rule: &Rule, cx: &mut Context<Self>) -> Stateful<Div> {
         let (affinity, priority) = self.render_pickers(None, cx);
         let key = rule.key();
-        let running = self.matches.values().filter(|k| **k == key).count();
+        let matching = || self.matches.iter().filter(|(_, k)| **k == key).map(|(pid, _)| pid);
+        let children = matching().filter(|pid| self.from_parent.contains_key(pid)).count();
+        let running = match children {
+            0 => format!("{} running now", matching().count()),
+            n => format!("{} running now, plus {n} started by it", matching().count() - n),
+        };
         let scope = match &rule.path {
             Some(p) => format!("Only {p}"),
             None => format!("Any process named {}", rule.exe),
@@ -2624,6 +2719,22 @@ impl AffinityApp {
                     }),
             ),
         );
+        let children = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(checkbox(
+                "edit-children",
+                "Also apply to child processes",
+                self.edit_children,
+                cx.listener(|this, _, _, cx| {
+                    this.edit_children = !this.edit_children;
+                    cx.notify();
+                }),
+            ))
+            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                "Everything the program starts, even after it closes. Programs with a rule of their own keep that one.",
+            ));
         panel
             .child(
                 div()
@@ -2633,12 +2744,13 @@ impl AffinityApp {
                     .child(div().text_xs().text_color(rgb(MUTED)).child("EDIT SAVED RULE"))
                     .child(div().text_lg().text_color(rgb(TEXT)).truncate().child(rule.exe.clone()))
                     .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(scope))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!("{running} running now"))),
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(running)),
             )
             .child(settings_for)
             .child(affinity)
             .child(priority)
             .child(power)
+            .child(children)
             .child(
                 div()
                     .flex()
@@ -2696,6 +2808,12 @@ impl AffinityApp {
             col = col
                 .child(heading(format!("SAVED RULE{state} · {}", rule.label())))
                 .when(!conditions.is_empty(), |d| d.child(heading(capitalize(&conditions.join(" · ")))))
+                .when(self.from_parent.contains_key(&pid), |d| {
+                    d.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "Applies because {} started this process. Apply & remember gives it a rule of its own.",
+                        rule.exe
+                    )))
+                })
                 .child(self.saved_rule_buttons(rule, true, cx));
         }
         if let Some(rule) = system {
@@ -2736,7 +2854,16 @@ impl AffinityApp {
             .gap_5()
             .p_4()
             .overflow_y_scroll()
-            .track_scroll(&self.detail_scroll);
+            .track_scroll(&self.detail_scroll)
+            // Scrolling moves the cores from under a still pointer, which no
+            // mouse move reports.
+            .on_scroll(cx.listener(|this, _, _, cx| {
+                this.core_tip_since = None;
+                this.core_tip_left = None;
+                if this.core_hover.take().is_some() {
+                    cx.notify();
+                }
+            }));
 
         let editing = self.editing.as_ref().and_then(|k| self.config.rule(k)).cloned();
         let panel = match (&editing, &self.selected) {
@@ -2991,7 +3118,7 @@ impl AffinityApp {
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    this.open_rule_menu(None, Some(menu_path.clone()), name.clone(), ev.position, cx)
+                                    this.open_rule_menu(None, Some(menu_path.clone()), None, name.clone(), ev.position, cx)
                                 }),
                             )
                             .child(
@@ -3064,7 +3191,7 @@ impl AffinityApp {
                             .on_mouse_down(MouseButton::Right, {
                                 let (key, name) = (key.clone(), r.label().to_string());
                                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    this.open_rule_menu(Some(key.clone()), None, name.clone(), ev.position, cx)
+                                    this.open_rule_menu(Some(key.clone()), None, None, name.clone(), ev.position, cx)
                                 })
                             })
                             .flex()
@@ -3327,12 +3454,13 @@ fn describe(mask: Option<usize>, priority: Option<Priority>, system: usize) -> S
 }
 
 /// A rule's conditions, for its summaries: "in front: cores 0-7, High",
-/// "on battery only".
+/// "on battery only", "children too".
 fn conditions(rule: &Rule, system: usize) -> Vec<String> {
     let front = rule.front.map(|f| {
         format!("in front: {}", describe(f.affinity.map(|m| m as usize & system), f.priority, system))
     });
-    front.into_iter().chain(rule.power.summary().map(str::to_string)).collect()
+    let children = rule.children.then(|| "children too".to_string());
+    front.into_iter().chain(rule.power.summary().map(str::to_string)).chain(children).collect()
 }
 
 fn capitalize(s: &str) -> String {

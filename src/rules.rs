@@ -43,6 +43,23 @@ impl Target {
     }
 }
 
+/// What a process had before `rule`, judging by its settings when the rule
+/// first applies to it. A value the rule itself sets, normally or while in
+/// front, counts as unknown: Windows starts a process with its parent's
+/// cores, so a child of a program under the rule already has them.
+pub fn before(
+    rule: &Rule,
+    affinity: Option<usize>,
+    priority: Option<Priority>,
+    system_mask: usize,
+) -> (Option<usize>, Option<Priority>) {
+    let ours = [false, true].map(|in_front| Target::of(rule, in_front, system_mask));
+    (
+        affinity.filter(|a| ours.iter().all(|t| t.affinity != Some(*a))),
+        priority.filter(|p| ours.iter().all(|t| t.priority != Some(*p))),
+    )
+}
+
 /// Identifies a process across passes: PIDs get reused, so the start time
 /// is part of it (0 when it can't be read).
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -107,6 +124,7 @@ mod tests {
             priority: Some(Priority::High),
             front: None,
             power: Power::Always,
+            children: false,
             enabled: true,
         }
     }
@@ -184,10 +202,28 @@ mod tests {
     }
 
     #[test]
+    fn inherited_settings_are_not_what_it_had_before() {
+        let mut r = rule("a.exe", None, 0x0f);
+        r.front = Some(Front { affinity: Some(0xf0), priority: None });
+        // Started by a program under the rule, behind or in front.
+        for inherited in [0x0f, 0xf0] {
+            let was = before(&r, Some(inherited), Some(Priority::Normal), 0xff);
+            assert_eq!(was, (None, Some(Priority::Normal)));
+            // So once the rule goes, it gets every core back.
+            assert_eq!(restore_value(Some(0x0f), was.0, 0xff), Some(0xff));
+        }
+        assert_eq!(before(&r, Some(0x3c), None, 0xff), (Some(0x3c), None), "its own cores");
+    }
+
+    #[test]
     fn conditions_are_saved_only_when_set() {
         let plain = rule("a.exe", None, 1);
         let saved = serde_json::to_string(&plain).unwrap();
-        assert!(!saved.contains("front") && !saved.contains("power"), "{saved}");
+        assert!(!saved.contains("front") && !saved.contains("power") && !saved.contains("children"), "{saved}");
+        let family = Rule { children: true, ..plain.clone() };
+        let saved = serde_json::to_string(&family).unwrap();
+        assert!(saved.contains(r#""children":true"#), "{saved}");
+        assert_eq!(serde_json::from_str::<Rule>(&saved).unwrap(), family);
 
         let front = Some(Front { affinity: None, priority: Some(Priority::High) });
         let r = Rule { front, power: Power::Battery, ..plain };
