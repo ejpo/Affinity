@@ -43,6 +43,7 @@
   - **Which one wins:** the list is in order of strength; drag a profile to move it. If several profiles that are on have a rule for the same program, the highest one's applies. Lower profiles still cover everything else. A rule that's disabled, or waiting for its power source, leaves the program to the profiles below it.
   - **Adding rules:** choose the profile under **Remember in profile** before **Apply & remember**, or move a saved rule with **Profile** in its editor. Rules from a profile show its name in their pill.
   - Profiles hold saved rules only. System rules always apply.
+- **Import and export:** ☰ → **Export rules…** saves your rules and profiles to a JSON file, for a backup or another PC. **Import rules…** first shows what a file would add or replace, and changes nothing until you confirm. An import never removes anything. Profiles are matched by name: one you already have keeps its switch and its place, and new ones go below yours. System rules and Affinity's other settings aren't included.
 - **Removing or disabling a rule** puts back the processes it changed, as turning rules off does. Each setting the rule set goes back to what the process had before; if it already had the rule's value then (usually left over from an earlier Affinity session), it's reset to all cores and Normal priority instead. A disabled rule is kept but not applied. Disabled rules show dimmed, with a grey "rule · disabled" pill on matching processes, and still take precedence (a disabled path rule doesn't hand its processes to a name rule).
 - **Managing rules:** right-click a process, a saved rule or a system rule for **Edit rule**, **Disable rule** (or **Enable rule**) and **Remove rule**. The details pane has the same buttons for the selected process's rules, and the rule editor has Disable and Remove next to Save.
 - **Apply rules** is a master on/off switch. Turning it off **restores the original affinity and priority** of every process a rule changed, and turning it back on re-applies the rules.
@@ -202,6 +203,8 @@ Each push to `main` builds again and publishes a release tagged with the version
 | `src/family.rs` | Which process started which, for rules that cover child processes |
 | `src/profiles.rs` | Which profiles are on, and their order |
 | `src/profile_ui.rs` | Profiles in the window: the list, drag and drop, the page to edit one |
+| `src/transfer.rs` | Import and export: the file format, and what an import changes |
+| `src/transfer_ui.rs` | The file dialogs and the panel that previews an import |
 | `src/config.rs` | Saved rules (`config.json`) and the Start with Windows setting |
 | `src/tray.rs` | Tray icon and its context menu |
 | `src/win.rs` | Hide and show the window, single-instance guard, foreground window and power source, privileges, running the helper through UAC |

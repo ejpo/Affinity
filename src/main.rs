@@ -8,6 +8,8 @@ mod proc;
 mod profile_ui;
 mod profiles;
 mod rules;
+mod transfer;
+mod transfer_ui;
 mod tray;
 mod update;
 mod win;
@@ -32,6 +34,7 @@ use proc::{ApplyError, Priority, ProcInfo, format_mask};
 use profile_ui::Field;
 use profiles::Activity;
 use rules::{ProcKey, Sets, Target};
+use transfer_ui::Import;
 use tray::{ProfileLine, RuleLine, Tray, TrayCmd};
 use win::Hwnd;
 
@@ -397,6 +400,8 @@ struct AffinityApp {
 
     menu_open: bool,
     about: Option<AboutTab>,
+    /// An import waiting for confirmation, over everything else.
+    import: Option<Import>,
     /// Expanded group in the third-party licenses list.
     about_expanded: Option<usize>,
 }
@@ -530,6 +535,7 @@ impl AffinityApp {
             tray,
             menu_open: false,
             about: None,
+            import: None,
             about_expanded: None,
         };
         this.refresh_helper();
@@ -2042,6 +2048,13 @@ impl AffinityApp {
         if self.marked.is_some() {
             return; // the IME owns these keys while composing
         }
+        if self.import.is_some() {
+            if ks.key == "escape" {
+                self.cancel_import(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         // Esc closes the topmost overlay first.
         if ks.key == "escape" && (self.about.is_some() || self.menu_open) {
             if self.about.is_some() {
@@ -2123,7 +2136,7 @@ impl AffinityApp {
     }
 
     fn set_typed_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
-        if self.about.is_some() {
+        if self.about.is_some() || self.import.is_some() {
             return;
         }
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -2375,6 +2388,15 @@ impl AffinityApp {
             .child(
                 item("menu-logs", "Open log folder", "")
                     .on_click(cx.listener(|this, _, _, cx| this.open_log_folder(cx))),
+            )
+            .child(div().my_1().h(px(1.)).bg(rgb(BORDER)))
+            .child(
+                item("menu-import", "Import rules…", "")
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_import(cx))),
+            )
+            .child(
+                item("menu-export", "Export rules…", "")
+                    .on_click(cx.listener(|this, _, _, cx| this.export_rules(cx))),
             )
             .child(div().my_1().h(px(1.)).bg(rgb(BORDER)))
             .child(item("menu-update-now", "Check for updates", "").on_click(cx.listener(|this, _, _, cx| {
@@ -3325,14 +3347,7 @@ impl AffinityApp {
     fn render_rule_rows(&self, profile: u32, rules: &[Rule], cx: &mut Context<Self>) -> Div {
         div().flex().flex_col().gap_1().children(rules.iter().map(|r| {
             let key = rule_key(profile, r);
-            let summary = [
-                r.affinity.map(|m| format!("Cores {}", format_mask(m as usize, self.system_mask))),
-                r.priority.map(|p| p.label().to_string()),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
+            let summary = rule_summary(r, self.system_mask);
             let conditions = conditions(r, self.system_mask);
             let problem = if self.rule_needs_helper(&key) {
                 Some("Can't change it directly: make it a system rule".to_string())
@@ -3592,6 +3607,7 @@ impl Render for AffinityApp {
                 .child(self.render_menu(cx))
             })
             .when_some(self.about, |root, tab| root.child(self.render_about(tab, cx)))
+            .when_some(self.import.as_ref(), |root, import| root.child(self.render_import(import, cx)))
             .when_some(self.render_rule_menu(window, cx), |root, menu| root.child(menu))
             .when_some(self.render_core_tip(window), |root, tip| root.child(tip))
     }
@@ -3641,6 +3657,12 @@ fn describe(mask: Option<usize>, priority: Option<Priority>, system: usize) -> S
         parts.push(p.label().to_string());
     }
     if parts.is_empty() { "no change".into() } else { parts.join(", ") }
+}
+
+/// A rule's normal settings, for its summaries: "Cores 0-7 · High".
+fn rule_summary(rule: &Rule, system: usize) -> String {
+    let cores = rule.affinity.map(|m| format!("Cores {}", format_mask(m as usize, system)));
+    cores.into_iter().chain(rule.priority.map(|p| p.label().to_string())).collect::<Vec<_>>().join(" · ")
 }
 
 /// A rule's conditions, for its summaries: "in front: cores 0-7, High",
