@@ -33,6 +33,11 @@
 - **Editing a rule:** click a saved rule to open it in the detail panel, change its cores or priority (or set the priority to *Don't change*) or its conditions (below), and press **Save rule**. Running processes pick up the change straight away.
 - **While in front:** a rule can have a second set of cores and priority, used while the program's window is the active one, e.g. High in front and Below normal behind. Set it in the rule editor under **While in front**. It covers every process the rule matches, so a browser's background processes are included, and switches the moment you change windows. Anything left *Same as normal* follows the rule's normal settings. Matching processes show a "rule · in front" pill meanwhile. Opening Affinity makes Affinity the active window, so the program goes back to its normal settings.
 - **On battery or on mains:** a rule can apply only on battery or only on mains power (**Applies** in the rule editor). While it's waiting for the other power source, its processes are put back as if it were disabled, with a grey "rule · on battery only" (or "on mains only") pill. Plugging in or unplugging takes effect within 2 seconds. A PC without a battery always counts as on mains.
+- **Child processes:** tick **Also apply to child processes** in the rule editor to cover everything the program starts, and everything those programs start, e.g. a launcher and its games. Off by default. Right-click a covered process and choose **Go to** to jump to the process its rule comes from.
+  - A program with a rule of its own keeps that one, even while it's disabled. If several programs above a process have rules covering child processes, the closest one applies.
+  - Children keep the rule after the program that started them closes. They show a "rule · via launcher.exe" pill, and count as one program with it for *While in front*. They aren't announced as notifications.
+  - Affinity has to see the parent running at one of its 2-second checks, so a child whose parent starts and exits in between is missed.
+  - Even without this, Windows starts every process with the cores of the program that started it. The setting keeps them in force and adds the rule's priority and conditions.
 - **Removing or disabling a rule** puts back the processes it changed, as turning rules off does. Each setting the rule set goes back to what the process had before; if it already had the rule's value then (usually left over from an earlier Affinity session), it's reset to all cores and Normal priority instead. A disabled rule is kept but not applied. Disabled rules show dimmed, with a grey "rule · disabled" pill on matching processes, and still take precedence (a disabled path rule doesn't hand its processes to a name rule).
 - **Managing rules:** right-click a process, a saved rule or a system rule for **Edit rule**, **Disable rule** (or **Enable rule**) and **Remove rule**. The details pane has the same buttons for the selected process's rules, and the rule editor has Disable and Remove next to Save.
 - **Apply rules** is a master on/off switch. Turning it off **restores the original affinity and priority** of every process a rule changed, and turning it back on re-applies the rules.
@@ -188,6 +193,7 @@ Each push to `main` builds again and publishes a release tagged with the version
 |---|---|
 | `src/main.rs` | App state, rule enforcement, the main window UI, text input, ☰ menu |
 | `src/proc.rs` | Win32 process layer: enumerate processes, read and set affinity and priority |
+| `src/family.rs` | Which process started which, for rules that cover child processes |
 | `src/config.rs` | Saved rules (`config.json`) and the Start with Windows setting |
 | `src/tray.rs` | Tray icon and its context menu |
 | `src/win.rs` | Hide and show the window, single-instance guard, foreground window and power source, privileges, running the helper through UAC |

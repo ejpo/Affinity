@@ -226,9 +226,10 @@ privileges or what it reads.
   (`GetSystemPowerStatus`).
 
 **Phase 4: Child processes**
-- [ ] Optionally apply a rule to a program's children, found through the
+- [x] Optionally apply a rule to a program's children, found through the
   snapshot's parent PID. A child must have started after its parent (PID
-  reuse guard), and a child's own rule wins.
+  reuse guard), and a child's own rule wins. Covers every level below, and
+  children keep the rule after the parent exits.
 
 **Phase 5: Profiles**
 - [ ] Profiles with their own rules, optional trigger processes (exe name

@@ -76,6 +76,9 @@ pub struct ProcInfo {
     /// With the PID it tells a process apart from a later one that reuses
     /// the PID.
     pub started: u64,
+    /// PID of the process that started it. That one may have exited, and its
+    /// PID may belong to another process by now (see `family.rs`).
+    pub parent: u32,
     /// Usage figures, read only when asked for (the window is showing) and
     /// only for processes Affinity can open.
     pub usage: Option<Usage>,
@@ -187,7 +190,8 @@ pub fn list_processes(with_usage: bool) -> Vec<ProcInfo> {
                     }
                     Err(_) => (None, None, 0, None),
                 };
-                out.push(ProcInfo { pid, name, priority, affinity, started, usage });
+                let parent = entry.th32ParentProcessID;
+                out.push(ProcInfo { pid, name, priority, affinity, started, parent, usage });
             }
             ok = Process32NextW(snapshot.0, &mut entry).is_ok();
         }
@@ -314,6 +318,22 @@ mod tests {
         assert!(apply(pid, Some(0), None).is_err());
         assert!(can_change(pid));
         assert!(image_path(pid).is_some_and(|p| p.to_lowercase().ends_with(".exe")));
+    }
+
+    #[test]
+    fn a_child_names_its_parent_and_starts_after_it() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let procs = list_processes(false);
+        let _ = child.kill();
+        let _ = child.wait();
+        let find = |pid| procs.iter().find(|p| p.pid == pid).unwrap();
+        let (me, kid) = (find(std::process::id()), find(child.id()));
+        assert_eq!(kid.parent, me.pid);
+        assert!(me.started != 0 && me.started <= kid.started);
     }
 
     #[test]

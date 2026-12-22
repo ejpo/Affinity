@@ -37,6 +37,10 @@ pub struct Rule {
     /// Only apply the rule on this power source.
     #[serde(default, skip_serializing_if = "Power::is_always")]
     pub power: Power,
+    /// Also apply to the processes the program starts, and those they start,
+    /// unless they have a rule of their own (see `family.rs`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub children: bool,
     /// A turned-off rule is kept but not applied, and the processes it
     /// changed are restored. Older configs have no field: on.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
@@ -126,6 +130,10 @@ fn yes() -> bool {
 
 fn is_true(b: &bool) -> bool {
     *b
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl Default for Config {
