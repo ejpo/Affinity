@@ -5,6 +5,8 @@ use std::sync::Arc;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::config::Mode;
+
 /// Something the user did in the tray, forwarded to the app.
 #[derive(Debug, Clone)]
 pub enum TrayCmd {
@@ -15,6 +17,7 @@ pub enum TrayCmd {
     ToggleUpdateCheck,
     /// Open the window filtered to this exe.
     ShowRule(String),
+    SetProfile(u32, Mode),
     Quit,
 }
 
@@ -25,12 +28,32 @@ const ID_NOTIFY: &str = "notify";
 const ID_UPDATES: &str = "update-check";
 const ID_QUIT: &str = "quit";
 const RULE_PREFIX: &str = "rule:";
+/// Followed by the profile's id, ":" and the mode's name.
+const PROFILE_PREFIX: &str = "profile:";
+const MODES: [(&str, &str, Mode); 3] =
+    [("auto", "Automatic", Mode::Auto), ("on", "On", Mode::On), ("off", "Off", Mode::Off)];
+
+fn parse_profile_id(id: &str) -> Option<TrayCmd> {
+    let (profile, mode) = id.strip_prefix(PROFILE_PREFIX)?.split_once(':')?;
+    let mode = MODES.iter().find(|m| m.0 == mode)?.2;
+    Some(TrayCmd::SetProfile(profile.parse().ok()?, mode))
+}
 
 /// One line in the "Saved rules" submenu.
 #[derive(Clone, PartialEq)]
 pub struct RuleLine {
     pub exe: String,
     pub label: String,
+}
+
+/// One profile in the "Profiles" submenu.
+#[derive(Clone, PartialEq)]
+pub struct ProfileLine {
+    pub id: u32,
+    pub name: String,
+    pub mode: Mode,
+    /// On right now.
+    pub on: bool,
 }
 
 pub struct Tray {
@@ -44,6 +67,8 @@ pub struct Tray {
     icon_id: Option<u32>,
     rules: Submenu,
     shown_rules: Vec<RuleLine>,
+    profiles: Submenu,
+    shown_profiles: Vec<ProfileLine>,
 }
 
 impl Tray {
@@ -59,6 +84,7 @@ impl Tray {
         let open = MenuItem::with_id(ID_OPEN, "Open Affinity", true, None);
         let rules_enabled = CheckMenuItem::with_id(ID_RULES, "Apply saved rules", true, rules_enabled, None);
         let rules = Submenu::new("Saved rules", true);
+        let profiles = Submenu::new("Profiles", true);
         let notify = CheckMenuItem::with_id(ID_NOTIFY, "Notify when rules apply", true, notify, None);
         let autostart = CheckMenuItem::with_id(ID_AUTOSTART, "Start with Windows", true, autostart, None);
         let updates = CheckMenuItem::with_id(ID_UPDATES, "Check for updates daily", true, update_check, None);
@@ -70,6 +96,7 @@ impl Tray {
             &PredefinedMenuItem::separator(),
             &rules_enabled,
             &rules,
+            &profiles,
             &notify,
             &PredefinedMenuItem::separator(),
             &autostart,
@@ -101,7 +128,10 @@ impl Tray {
                 ID_QUIT => TrayCmd::Quit,
                 _ => match id.strip_prefix(RULE_PREFIX) {
                     Some(exe) => TrayCmd::ShowRule(exe.to_string()),
-                    None => return,
+                    None => match parse_profile_id(id) {
+                        Some(cmd) => cmd,
+                        None => return,
+                    },
                 },
             };
             let _ = tx.try_send(cmd);
@@ -121,9 +151,43 @@ impl Tray {
         if icon_id.is_none() {
             affinity_helper::log::write("couldn't find the tray icon's id; notifications won't show");
         }
-        let mut this = Self { _icon: tray, rules_enabled, autostart, notify, updates, icon_id, rules, shown_rules: Vec::new() };
+        let mut this = Self {
+            _icon: tray,
+            rules_enabled,
+            autostart,
+            notify,
+            updates,
+            icon_id,
+            rules,
+            shown_rules: Vec::new(),
+            profiles,
+            shown_profiles: Vec::new(),
+        };
         this.set_rules(Vec::new());
+        this.set_profiles(Vec::new());
         Ok(this)
+    }
+
+    /// Rebuild the profiles submenu, only when its contents changed. Each
+    /// profile is a submenu of its own: Automatic, On, Off.
+    pub fn set_profiles(&mut self, lines: Vec<ProfileLine>) {
+        if lines == self.shown_profiles && !self.profiles.items().is_empty() {
+            return;
+        }
+        while self.profiles.remove_at(0).is_some() {}
+        if lines.is_empty() {
+            let _ = self.profiles.append(&MenuItem::new("No profiles", false, None));
+        }
+        for line in &lines {
+            let name = line.name.replace('&', "&&");
+            let menu = Submenu::new(format!("{name}  ·  {}", if line.on { "on" } else { "off" }), true);
+            for (id, label, mode) in MODES {
+                let id = format!("{PROFILE_PREFIX}{}:{id}", line.id);
+                let _ = menu.append(&CheckMenuItem::with_id(id, label, true, line.mode == mode, None));
+            }
+            let _ = self.profiles.append(&menu);
+        }
+        self.shown_profiles = lines;
     }
 
     /// Show a Windows notification from the tray icon (Windows 10 and 11
@@ -180,6 +244,20 @@ impl Tray {
         }
         self.rules.set_text(format!("Saved rules ({})", lines.len()));
         self.shown_rules = lines;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_profile_menu_ids() {
+        assert!(matches!(parse_profile_id("profile:12:on"), Some(TrayCmd::SetProfile(12, Mode::On))));
+        assert!(matches!(parse_profile_id("profile:1:auto"), Some(TrayCmd::SetProfile(1, Mode::Auto))));
+        for bad in ["profile:1", "profile:x:on", "profile:1:maybe", "rule:1:on"] {
+            assert!(parse_profile_id(bad).is_none(), "{bad}");
+        }
     }
 }
 

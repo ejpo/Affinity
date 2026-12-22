@@ -6,9 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::config::Rule;
 use crate::proc::ProcInfo;
-use crate::rules::{self, ProcKey};
+use crate::rules::{Found, ProcKey, Sets};
 
 /// More levels than any real process tree has.
 const MAX_DEPTH: usize = 64;
@@ -85,8 +84,8 @@ impl Family {
     /// The rule a process gets from what started it: that of the closest
     /// program above it whose rule covers child processes. Also returns that
     /// program's process, which may have exited.
-    pub fn rule_from_parent<'a>(&self, key: ProcKey, rules: &'a [Rule]) -> Option<(ProcKey, &'a Rule)> {
-        if !rules.iter().any(|r| r.children) {
+    pub fn rule_from_parent<'a>(&self, key: ProcKey, rules: &Sets<'a>) -> Option<(ProcKey, Found<'a>)> {
+        if !rules.any_children() {
             return None;
         }
         let parent = |k: &ProcKey| self.members.get(k).and_then(|m| m.parent);
@@ -94,7 +93,7 @@ impl Family {
             .take(MAX_DEPTH)
             .filter_map(|k| Some((k, self.members.get(&k)?)))
             .find_map(|(k, m)| {
-                rules::find(rules, &m.exe, m.path.as_deref()).filter(|r| r.children).map(|r| (k, r))
+                rules.find(&m.exe, m.path.as_deref()).filter(|f| f.rule.children).map(|f| (k, f))
             })
     }
 }
@@ -102,7 +101,7 @@ impl Family {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Power;
+    use crate::config::{Power, Rule};
 
     fn proc(pid: u32, started: u64, parent: u32, name: &str) -> ProcInfo {
         ProcInfo { pid, name: name.into(), priority: None, affinity: None, started, parent, usage: None }
@@ -122,7 +121,7 @@ mod tests {
     }
 
     fn covered_by(f: &Family, pid: u32, started: u64, rules: &[Rule]) -> Option<String> {
-        f.rule_from_parent(ProcKey { pid, started }, rules).map(|(_, r)| r.exe.clone())
+        f.rule_from_parent(ProcKey { pid, started }, &Sets::only(rules)).map(|(_, f)| f.rule.exe.clone())
     }
 
     #[test]
@@ -133,7 +132,7 @@ mod tests {
         let rules = [rule("launcher.exe", None, true)];
         assert_eq!(covered_by(&f, 20, 200, &rules).as_deref(), Some("launcher.exe"));
         assert_eq!(covered_by(&f, 30, 300, &rules).as_deref(), Some("launcher.exe"));
-        let from = f.rule_from_parent(ProcKey { pid: 30, started: 300 }, &rules).map(|(k, _)| k);
+        let from = f.rule_from_parent(ProcKey { pid: 30, started: 300 }, &Sets::only(&rules)).map(|(k, _)| k);
         assert_eq!(from, Some(ProcKey { pid: 10, started: 100 }), "the ruled program, not the one in between");
         assert_eq!(covered_by(&f, 10, 100, &rules), None, "not its own child");
         assert_eq!(covered_by(&f, 30, 300, &[rule("launcher.exe", None, false)]), None, "off unless asked for");

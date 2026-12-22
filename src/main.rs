@@ -5,6 +5,8 @@ mod config;
 mod family;
 mod load;
 mod proc;
+mod profile_ui;
+mod profiles;
 mod rules;
 mod tray;
 mod update;
@@ -24,11 +26,13 @@ use gpui::{
 
 use affinity_helper as sys;
 use about::AboutTab;
-use config::{Config, Front, Power, Rule};
+use config::{Config, DEFAULT_PROFILE, Front, Power, Rule, rule_key, split_key};
 use family::Family;
 use proc::{ApplyError, Priority, ProcInfo, format_mask};
-use rules::{ProcKey, Target};
-use tray::{RuleLine, Tray, TrayCmd};
+use profile_ui::Field;
+use profiles::Activity;
+use rules::{ProcKey, Sets, Target};
+use tray::{ProfileLine, RuleLine, Tray, TrayCmd};
 use win::Hwnd;
 
 const REFRESH: Duration = Duration::from_secs(2);
@@ -101,7 +105,7 @@ enum SortBy {
 /// A process that a saved rule applies to.
 struct Managed {
     exe: String,
-    /// The rule's key (`Rule::key`).
+    /// The rule's key (`config::rule_key`).
     rule: String,
     /// The rule as it was when last applied, to notice when it's edited.
     saved: Rule,
@@ -260,7 +264,9 @@ struct AffinityApp {
     /// Indices into `procs` that match the filter.
     visible: Vec<usize>,
     filter: String,
-    /// Byte range of `filter` that an IME is still composing.
+    /// What typed text goes into.
+    typing: Field,
+    /// Byte range of that text that an IME is still composing.
     marked: Option<Range<usize>>,
     system_mask: usize,
 
@@ -278,12 +284,27 @@ struct AffinityApp {
     edit_power: Power,
     /// Rule editor: also apply to child processes.
     edit_children: bool,
+    /// Rule editor: the profile the rule is saved in.
+    edit_profile: u32,
+    /// The profile "Apply & remember" saves in.
+    save_to: u32,
+    /// The profile open in the detail panel, if any.
+    profile_open: Option<u32>,
+    /// The next click in the process list picks a program that turns the
+    /// open profile on.
+    picking: bool,
+    /// Delete was pressed on the open profile; it takes a second press.
+    confirm_delete: bool,
     /// Full exe path of the selected process, if Windows reveals it.
     selected_path: Option<String>,
     /// Whether Affinity itself may change the selected process.
     selected_writable: bool,
 
     config: Config,
+    /// Which profiles are on.
+    activity: Activity,
+    /// Profiles that went on (`true`) or off in the last pass.
+    profile_changes: Vec<(String, bool)>,
     /// Processes a saved rule applies to. Empty while rules are off.
     managed: HashMap<ProcKey, Managed>,
     /// The key of the rule matching each running process, by PID, whether
@@ -446,6 +467,7 @@ impl AffinityApp {
             procs: Vec::new(),
             visible: Vec::new(),
             filter: String::new(),
+            typing: Field::Filter,
             marked: None,
             system_mask,
             selected: None,
@@ -456,9 +478,16 @@ impl AffinityApp {
             edit_front: (None, None),
             edit_power: Power::Always,
             edit_children: false,
+            edit_profile: DEFAULT_PROFILE,
+            save_to: DEFAULT_PROFILE,
+            profile_open: None,
+            picking: false,
+            confirm_delete: false,
             selected_path: None,
             selected_writable: true,
             config,
+            activity: Activity::default(),
+            profile_changes: Vec::new(),
             managed: HashMap::new(),
             matches: HashMap::new(),
             from_parent: HashMap::new(),
@@ -578,8 +607,14 @@ impl AffinityApp {
         let mut procs = procs;
         let applied_now = self.enforce_on(&mut procs);
         if announce {
+            if self.config.rules_enabled {
+                for (name, on) in std::mem::take(&mut self.profile_changes) {
+                    let text = format!("The profile {name} is now {}", if on { "on" } else { "off" });
+                    self.notify_rule("Profile switched", &name, text);
+                }
+            }
             for a in applied_now.into_iter().filter(|a| !known.contains(&a.key)) {
-                self.notify_rule(&a.exe, a.text);
+                self.notify_rule("Rule applied", &a.exe, a.text);
             }
         }
         self.notify_system_rules();
@@ -634,17 +669,19 @@ impl AffinityApp {
         self.matches.clear();
         self.from_parent.clear();
         self.family.update(procs);
-        for p in procs.iter() {
-            let path = if rules::wants_path(&self.config.rules, &p.name) {
-                self.paths.entry(key_of(p)).or_insert_with(|| proc::image_path(p.pid)).clone()
-            } else {
-                None
-            };
-            if let Some(path) = &path {
+        for p in procs.iter().filter(|p| rules::any_wants_path(&self.config, &p.name)) {
+            let path = self.paths.entry(key_of(p)).or_insert_with(|| proc::image_path(p.pid));
+            if let Some(path) = path {
                 self.family.set_path(key_of(p), path);
             }
-            if let Some(r) = rules::find(&self.config.rules, &p.name, path.as_deref()) {
-                self.matches.insert(p.pid, r.key());
+        }
+        self.on_battery = win::on_battery();
+        self.update_profiles(procs);
+        let sets = Sets::new(&self.config, &self.activity, self.on_battery);
+        for p in procs.iter() {
+            let path = self.paths.get(&key_of(p)).and_then(|p| p.as_deref());
+            if let Some(found) = sets.find(&p.name, path) {
+                self.matches.insert(p.pid, found.key());
             }
         }
         // A process without a rule of its own can get one from what started
@@ -653,12 +690,11 @@ impl AffinityApp {
             if self.matches.contains_key(&p.pid) {
                 continue;
             }
-            if let Some((parent, r)) = self.family.rule_from_parent(key_of(p), &self.config.rules) {
+            if let Some((parent, found)) = self.family.rule_from_parent(key_of(p), &sets) {
                 self.from_parent.insert(p.pid, parent);
-                self.matches.insert(p.pid, r.key());
+                self.matches.insert(p.pid, found.key());
             }
         }
-        self.on_battery = win::on_battery();
         self.front_rule = self.foreground_rule();
         let mut applied = Vec::new();
         for p in procs.iter_mut() {
@@ -677,7 +713,7 @@ impl AffinityApp {
     /// the next pass.
     fn foreground_changed(&mut self, cx: &mut Context<Self>) {
         let has_front = |r: &Rule| r.enabled && r.front.is_some();
-        if !self.config.rules_enabled || !self.config.rules.iter().any(has_front) {
+        if !self.config.rules_enabled || !self.config.rule_sets().any(|(_, rules)| rules.iter().any(has_front)) {
             return;
         }
         let now = self.foreground_rule();
@@ -715,7 +751,8 @@ impl AffinityApp {
         // A turned-off rule still matches (so a name rule doesn't take over
         // from a turned-off path rule) but applies nothing. The same goes
         // for a rule waiting for its power source.
-        let rule = self.matches.get(&p.pid).and_then(|k| self.config.rule(k)).filter(|r| r.enabled).cloned();
+        let rule_key = self.matches.get(&p.pid).cloned().unwrap_or_default();
+        let rule = self.config.rule(&rule_key).filter(|r| r.enabled).cloned();
         let waiting = rule.as_ref().is_some_and(|r| !r.power.met(self.on_battery));
         let Some(rule) = rule.filter(|_| !waiting) else {
             // While waiting, remember which processes the rule leaves alone
@@ -731,13 +768,12 @@ impl AffinityApp {
             }
             return;
         };
-        let rule_key = rule.key();
         let in_front = self.front_rule.as_ref() == Some(&rule_key);
         let target = Target::of(&rule, in_front, self.system_mask);
 
         // Same rule as last pass: only switch it between its normal and its
         // "while in front" settings, or put it back if something changed it.
-        if let Some(m) = self.managed.get_mut(&key).filter(|m| m.saved == rule) {
+        if let Some(m) = self.managed.get_mut(&key).filter(|m| m.saved == rule && m.rule == rule_key) {
             if !matches!(m.state, Hold::Applied) {
                 return;
             }
@@ -796,7 +832,11 @@ impl AffinityApp {
             Ok(()) => {
                 // Child processes come and go too often to announce.
                 let child = self.from_parent.contains_key(&p.pid);
-                let via = if child { format!(", child process of {}", rule.exe) } else { String::new() };
+                let mut via = if child { format!(", child process of {}", rule.exe) } else { String::new() };
+                let profile = split_key(&rule_key).0;
+                if profile != DEFAULT_PROFILE {
+                    via += &format!(", profile {}", self.config.profile_label(profile));
+                }
                 sys::log::write(&format!("rule applied: {} (pid {}{via}): {what}", p.name, p.pid));
                 if earlier.is_none() && !child {
                     applied_now.push(NewlyApplied { key, exe: p.name.clone(), text: format!("{}: {what}", p.name) });
@@ -869,12 +909,23 @@ impl AffinityApp {
         if self.tray.is_none() {
             return;
         }
+        let profiles: Vec<ProfileLine> = self
+            .config
+            .profiles
+            .iter()
+            .map(|p| ProfileLine {
+                id: p.id,
+                name: p.label().to_string(),
+                mode: p.mode,
+                on: self.activity.is_on(p.id),
+            })
+            .collect();
         let lines: Vec<RuleLine> = self
             .config
-            .rules
-            .iter()
-            .map(|r| {
-                let key = r.key();
+            .rule_sets()
+            .flat_map(|(profile, rules)| rules.iter().map(move |r| (profile, r)))
+            .map(|(profile, r)| {
+                let key = rule_key(profile, r);
                 let running = self.matches.values().filter(|k| **k == key).count();
                 let mut parts = vec![r.label().to_string()];
                 if let Some(m) = r.affinity {
@@ -884,6 +935,9 @@ impl AffinityApp {
                     parts.push(p.label().to_string());
                 }
                 parts.extend(conditions(r, self.system_mask));
+                if profile != DEFAULT_PROFILE {
+                    parts.push(self.config.profile_label(profile).to_string());
+                }
                 if !r.enabled {
                     parts.push("disabled".into());
                 }
@@ -901,6 +955,7 @@ impl AffinityApp {
         if let Some(tray) = self.tray.as_mut() {
             tray.set_checks(rules_enabled, notify, autostart, update_check);
             tray.set_rules(lines);
+            tray.set_profiles(profiles);
         }
     }
 
@@ -946,6 +1001,7 @@ impl AffinityApp {
             TrayCmd::ToggleAutostart => self.toggle_autostart(cx),
             TrayCmd::ToggleNotify => self.toggle_notify(cx),
             TrayCmd::ToggleUpdateCheck => self.set_update_check(self.config.update_check != Some(true), cx),
+            TrayCmd::SetProfile(id, mode) => self.set_profile_mode(id, mode, cx),
             TrayCmd::ShowRule(exe) => {
                 self.filter = exe;
                 self.marked = None;
@@ -959,9 +1015,9 @@ impl AffinityApp {
         }
     }
 
-    /// A Windows notification that a rule was applied, if they're turned
+    /// A Windows notification that a rule was applied or a profile switched, if they're turned
     /// on and the rate limits allow it.
-    fn notify_rule(&mut self, exe: &str, text: String) {
+    fn notify_rule(&mut self, title: &str, exe: &str, text: String) {
         if !self.config.notify_rules {
             return;
         }
@@ -971,7 +1027,7 @@ impl AffinityApp {
         let more = std::mem::take(&mut self.notes.held_back);
         let text = if more > 0 { format!("{text}\n(+{more} more not shown)") } else { text };
         if let Some(tray) = self.tray.as_ref() {
-            if let Err(e) = tray.notify("Rule applied", &text) {
+            if let Err(e) = tray.notify(title, &text) {
                 sys::log::write(&format!("couldn't show a notification: {e}"));
             }
         }
@@ -1001,7 +1057,7 @@ impl AffinityApp {
                 rule.priority.map(from_system_priority),
                 self.system_mask,
             );
-            self.notify_rule(&exe, format!("System rule for {exe}: {what}"));
+            self.notify_rule("Rule applied", &exe, format!("System rule for {exe}: {what}"));
         }
     }
 
@@ -1466,7 +1522,16 @@ impl AffinityApp {
         self.selected = Some((p.pid, p.name.clone()));
         self.editing = None;
         self.edit_in_front = false;
+        self.profile_open = None;
+        self.picking = false;
+        self.marked = self.marked.take().filter(|_| self.typing == Field::Filter);
+        self.typing = Field::Filter;
         let rule = self.matches.get(&p.pid).and_then(|k| self.config.rule(k));
+        // Saving again goes where the process's own rule is; for a process
+        // without one, where the last rule went.
+        if let Some(k) = self.matches.get(&p.pid).filter(|_| !self.from_parent.contains_key(&p.pid)) {
+            self.save_to = split_key(k).0;
+        }
         self.match_path = rule.is_some_and(|r| r.path.is_some());
         self.edit_mask = p
             .affinity
@@ -1508,25 +1573,15 @@ impl AffinityApp {
         self.status = Some(Status { text, error });
     }
 
-    fn apply_selected(&mut self, remember: bool, cx: &mut Context<Self>) {
-        let Some((pid, name)) = self.selected.clone() else { return };
-        if self.edit_mask == 0 {
-            self.set_status("Pick at least one CPU core", true);
-            cx.notify();
-            return;
-        }
-        let Some(before) = self.procs.iter().find(|p| p.pid == pid).cloned() else { return };
-        let key = key_of(&before);
-        let want = Target { affinity: Some(self.edit_mask), priority: self.edit_priority };
-        // Saving a rule without a priority undoes the one its old version set.
-        let change =
-            self.managed.get(&key).filter(|_| remember).map_or(want, |m| m.change_to(want, self.system_mask));
-        let result = proc::apply(pid, change.affinity, change.priority);
+    /// Apply the picked settings to the selected process, now and only once.
+    /// Returns whether that worked; the status says so either way.
+    fn apply_by_hand(&mut self, pid: u32, name: &str) -> bool {
+        let result = proc::apply(pid, Some(self.edit_mask), self.edit_priority);
         match &result {
             Ok(()) => {
                 if let Some(p) = self.procs.iter_mut().find(|p| p.pid == pid) {
-                    p.affinity = change.affinity.or(p.affinity);
-                    p.priority = change.priority.or(p.priority);
+                    p.affinity = Some(self.edit_mask);
+                    p.priority = self.edit_priority.or(p.priority);
                 }
                 sys::log::write(&format!(
                     "applied by hand: {name} (pid {pid}): {}",
@@ -1536,14 +1591,26 @@ impl AffinityApp {
             }
             Err(e) => self.set_status(format!("{name}: {e}"), true),
         }
+        result.is_ok()
+    }
 
+    fn apply_selected(&mut self, remember: bool, cx: &mut Context<Self>) {
+        let Some((pid, name)) = self.selected.clone() else { return };
+        if self.edit_mask == 0 {
+            self.set_status("Pick at least one CPU core", true);
+            cx.notify();
+            return;
+        }
+        let Some(key) = self.procs.iter().find(|p| p.pid == pid).map(key_of) else { return };
         if !remember {
             // A rule would put its settings back within a pass, so it leaves
             // this process alone until it restarts.
-            if let Some(m) = self.managed.get_mut(&key).filter(|_| result.is_ok()) {
-                m.state = Hold::Paused;
-                sys::log::write(&format!("rule paused for {name} (pid {pid}): changed by hand"));
-                self.set_status(format!("Applied to {name} ({pid}). Its rule leaves it alone until it restarts."), false);
+            if self.apply_by_hand(pid, &name) {
+                if let Some(m) = self.managed.get_mut(&key) {
+                    m.state = Hold::Paused;
+                    sys::log::write(&format!("rule paused for {name} (pid {pid}): changed by hand"));
+                    self.set_status(format!("Applied to {name} ({pid}). Its rule leaves it alone until it restarts."), false);
+                }
             }
             cx.notify();
             return;
@@ -1562,48 +1629,53 @@ impl AffinityApp {
         };
         // Conditions are set in the rule editor; saving over a rule from
         // here keeps the ones it has.
-        if let Some(old) = self.config.rule(&rule.key()) {
+        if self.config.profile(self.save_to).is_none() {
+            self.save_to = DEFAULT_PROFILE;
+        }
+        let profile = self.save_to;
+        let saved_key = rule_key(profile, &rule);
+        if let Some(old) = self.config.rule(&saved_key) {
             (rule.front, rule.power, rule.children) = (old.front, old.power, old.children);
         }
-        if self.config.rules_enabled {
-            // Turning rules off later restores what it had before any rule.
-            let earlier = self.managed.get(&key).and_then(|m| m.original);
-            let (state, original) = match &result {
-                Ok(()) => (Hold::Applied, Some(earlier.unwrap_or((before.affinity, before.priority)))),
-                Err(e) => (Hold::Failed(e.clone()), earlier),
-            };
-            // Affinity's own window is in front, so these are the normal settings.
-            let target = Target::of(&rule, false, self.system_mask);
-            self.managed.insert(
-                key,
-                Managed {
-                    exe: name.clone(),
-                    rule: rule.key(),
-                    saved: rule.clone(),
-                    target,
-                    changed: Instant::now(),
-                    original,
-                    state,
-                    drifts: Default::default(),
-                },
-            );
+        let mut label = rule.label().to_string();
+        let profile_name = self.config.profile_label(profile).to_string();
+        if profile != DEFAULT_PROFILE {
+            label += &format!(" in {profile_name}");
         }
-        self.matches.insert(pid, rule.key());
-        self.from_parent.remove(&pid);
-        let label = rule.label().to_string();
         let waiting = rule.power.summary().filter(|_| !rule.power.met(self.on_battery));
-        self.config.upsert(rule);
-        match self.config.save() {
-            Ok(()) if result.is_ok() => {
-                sys::log::write(&format!("rule saved for {label}"));
-                match waiting {
-                    Some(when) => self.set_status(format!("Saved rule for {label}. It applies {when}."), false),
-                    None => self.set_status(format!("Applied and saved rule for {label}"), false),
-                }
-            }
-            Ok(()) => {}
-            Err(e) => self.set_status(format!("Couldn't save rule: {e}"), true),
+        self.config.upsert(profile, rule);
+        if let Err(e) = self.config.save() {
+            self.set_status(format!("Couldn't save rule: {e}"), true);
+        } else {
+            sys::log::write(&format!("rule saved for {label}"));
+            self.set_status(format!("Applied and saved rule for {label}"), false);
         }
+        if !self.config.rules_enabled {
+            // Saved for later; this once it's applied by hand.
+            if self.apply_by_hand(pid, &name) {
+                self.set_status(format!("Applied to {name} and saved rule for {label}. Saved rules are off."), false);
+            }
+        } else {
+            // A process the rule left alone gets it again, even unchanged.
+            if let Some(m) = self.managed.get_mut(&key).filter(|m| !matches!(m.state, Hold::Applied)) {
+                m.rule.clear();
+            }
+            self.enforce_all();
+            let failed = self.managed.get(&key).and_then(|m| match &m.state {
+                Hold::Failed(e) => Some(format!("{name}: {e}")),
+                _ => None,
+            });
+            if let Some(text) = failed {
+                self.set_status(text, true);
+            } else if !self.activity.is_on(profile) {
+                self.set_status(format!("Saved rule for {label}. It applies while {profile_name} is on."), false);
+            } else if let Some(when) = waiting {
+                self.set_status(format!("Saved rule for {label}. It applies {when}."), false);
+            } else if self.matches.get(&pid) != Some(&saved_key) {
+                self.set_status(format!("Saved rule for {label}. Another rule for this process comes first."), false);
+            }
+        }
+        self.refilter();
         self.sync_tray();
         cx.notify();
     }
@@ -1621,7 +1693,12 @@ impl AffinityApp {
         self.edit_front = (front.affinity.map(|m| m as usize & self.system_mask).filter(|m| *m != 0), front.priority);
         self.edit_power = rule.power;
         self.edit_children = rule.children;
+        self.edit_profile = split_key(&key).0;
         self.edit_in_front = false;
+        self.profile_open = None;
+        self.picking = false;
+        self.typing = Field::Filter;
+        self.marked = None;
         // Opened from a process's details (or its right-click menu): go back
         // to it afterwards.
         self.edit_return = self.selected.as_ref().map(|s| s.0).filter(|pid| self.matches.get(pid) == Some(&key));
@@ -1669,6 +1746,7 @@ impl AffinityApp {
             Some(ix) => self.select(ix, cx),
             None => {
                 self.selected = None;
+                self.status = None;
                 cx.notify();
             }
         }
@@ -1677,7 +1755,8 @@ impl AffinityApp {
     /// Save the rule being edited and apply it to its running processes now
     /// rather than on the next pass.
     fn save_rule(&mut self, cx: &mut Context<Self>) {
-        let Some(mut rule) = self.editing.as_ref().and_then(|k| self.config.rule(k)).cloned() else { return };
+        let Some(old_key) = self.editing.clone() else { return };
+        let Some(mut rule) = self.config.rule(&old_key).cloned() else { return };
         self.show_front_settings(false);
         let (front_mask, front_priority) = self.edit_front;
         if self.edit_mask == 0 || front_mask == Some(0) {
@@ -1694,7 +1773,19 @@ impl AffinityApp {
         rule.power = self.edit_power;
         rule.children = self.edit_children;
         let label = rule.label().to_string();
-        self.config.upsert(rule);
+        let new_key = rule_key(self.edit_profile, &rule);
+        if new_key != old_key {
+            // Moved to another profile.
+            if self.config.rule(&new_key).is_some() {
+                let name = self.config.profile_label(self.edit_profile).to_string();
+                self.set_status(format!("{name} already has a rule for {label}"), true);
+                cx.notify();
+                return;
+            }
+            self.config.remove_rule(&old_key);
+            self.editing = Some(new_key);
+        }
+        self.config.upsert(self.edit_profile, rule);
         let saved = self.config.save();
         self.enforce_all();
         self.stop_editing(cx);
@@ -1720,7 +1811,7 @@ impl AffinityApp {
 
     /// Turns one saved rule off (its processes are restored) or back on.
     fn set_rule_enabled(&mut self, key: String, on: bool, cx: &mut Context<Self>) {
-        let Some(rule) = self.config.rules.iter_mut().find(|r| r.key() == key) else { return };
+        let Some(rule) = self.config.rule_mut(&key) else { return };
         rule.enabled = on;
         let label = rule.label().to_string();
         match self.config.save() {
@@ -1729,6 +1820,9 @@ impl AffinityApp {
                 self.set_status(
                     if on {
                         format!("Enabled the rule for {label}")
+                    } else if !self.config.profiles.is_empty() {
+                        // Another profile's rule may take over.
+                        format!("Disabled the rule for {label}")
                     } else {
                         format!("Disabled the rule for {label}; the processes it changed are restored")
                     },
@@ -1902,13 +1996,15 @@ impl AffinityApp {
         )
     }
 
-    /// Delete a saved rule and put back the processes it changed. Another
-    /// rule (a name rule, when a path rule goes) takes over on the next pass.
+    /// Delete a saved rule and put back the processes it changed, unless
+    /// another rule (a name rule, when a path rule goes, or a weaker
+    /// profile's) takes over.
     fn remove_rule(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(label) = self.config.rule(&key).map(|r| r.label().to_string()) else { return };
-        self.config.rules.retain(|r| r.key() != key);
+        self.config.remove_rule(&key);
         let restored = self.restore_where(|k| k == key);
-        self.matches.retain(|_, k| *k != key);
+        self.enforce_all();
+        self.refilter();
         if self.editing.as_deref() == Some(key.as_str()) {
             self.stop_editing(cx);
         }
@@ -1960,18 +2056,26 @@ impl AffinityApp {
         if self.about.is_some() {
             return; // don't edit the filter behind the About panel
         }
+        if ks.key == "escape" && self.picking {
+            self.picking = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let naming = self.typing != Field::Filter;
         match ks.key.as_str() {
-            "backspace" if m.control => self.filter.clear(),
+            "backspace" if m.control => self.typed_mut().clear(),
             "backspace" => {
-                self.filter.pop();
+                self.typed_mut().pop();
             }
+            "escape" | "enter" if naming => self.typing = Field::Filter,
             "escape" => self.filter.clear(),
             "v" if m.control => {
                 let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
                     return;
                 };
                 let line = text.lines().next().unwrap_or("").trim();
-                self.filter.push_str(line);
+                self.typed_mut().push_str(line);
             }
             "enter" => {
                 if self.visible.len() == 1 {
@@ -1981,34 +2085,66 @@ impl AffinityApp {
             }
             _ => return,
         }
-        self.refilter();
+        self.typed_changed(naming);
         cx.stop_propagation();
         cx.notify();
     }
 
-    fn set_filter_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+    /// The text being typed into: the filter, or the open profile's name.
+    fn typed(&self) -> &str {
+        match self.typing {
+            Field::ProfileName => self.profile_open.and_then(|id| self.config.profile(id)).map_or("", |p| &p.name),
+            Field::Filter => &self.filter,
+        }
+    }
+
+    fn typed_mut(&mut self) -> &mut String {
+        match self.typing {
+            Field::ProfileName => {
+                match self.profile_open.and_then(|id| self.config.profiles.iter_mut().find(|p| p.id == id)) {
+                    Some(p) => &mut p.name,
+                    None => &mut self.filter,
+                }
+            }
+            Field::Filter => &mut self.filter,
+        }
+    }
+
+    /// After a change to the filter, or (`name`) to a profile's name.
+    fn typed_changed(&mut self, name: bool) {
+        if !name {
+            self.refilter();
+            return;
+        }
+        if let Err(e) = self.config.save() {
+            self.set_status(format!("Couldn't save: {e}"), true);
+        }
+        self.sync_tray();
+    }
+
+    fn set_typed_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
         if self.about.is_some() {
             return;
         }
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
-        self.filter.replace_range(range, &text);
-        self.refilter();
+        self.typed_mut().replace_range(range, &text);
+        self.typed_changed(self.typing != Field::Filter);
         cx.notify();
     }
 
     fn utf16_to_byte(&self, utf16: usize) -> usize {
         let mut units = 0;
-        for (byte, ch) in self.filter.char_indices() {
+        for (byte, ch) in self.typed().char_indices() {
             if units >= utf16 {
                 return byte;
             }
             units += ch.len_utf16();
         }
-        self.filter.len()
+        self.typed().len()
     }
 
     fn byte_to_utf16(&self, byte: usize) -> usize {
-        self.filter[..byte].encode_utf16().count()
+        self.typed()[..byte].encode_utf16().count()
     }
 
     fn bytes_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -2016,30 +2152,36 @@ impl AffinityApp {
     }
 
     /// Range to replace: the one asked for, else the IME's composition, else
-    /// the caret (always at the end of the filter).
+    /// the caret (always at the end of the text).
     fn target_range(&self, range_utf16: Option<Range<usize>>) -> Range<usize> {
         range_utf16
             .map(|r| self.bytes_from_utf16(&r))
             .or(self.marked.clone())
-            .unwrap_or(self.filter.len()..self.filter.len())
+            .unwrap_or(self.typed().len()..self.typed().len())
     }
 
-    // ---------- view pieces ----------
-
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let empty = self.filter.is_empty();
-        // Registers the view as the window's text input target while painting,
-        // so WM_CHAR / IME text lands in `replace_text_in_range`.
+    /// Registers the view as the window's text input target while painting,
+    /// so WM_CHAR / IME text lands in `replace_text_in_range`. Goes in the
+    /// box that's being typed into, which must be `relative`.
+    fn text_input(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let focus = self.focus.clone();
         let entity = cx.entity();
-        let input_target = canvas(
+        canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| {
                 window.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx)
             },
         )
         .absolute()
-        .size_full();
+        .size_full()
+    }
+
+    // ---------- view pieces ----------
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let empty = self.filter.is_empty();
+        let typing = self.typing == Field::Filter;
+        let input_target = typing.then(|| self.text_input(cx));
         div()
             .flex()
             .items_center()
@@ -2050,13 +2192,19 @@ impl AffinityApp {
             .border_color(rgb(BORDER))
             .child(
                 div()
+                    .id("filter")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.typing = Field::Filter;
+                        this.marked = None;
+                        cx.notify();
+                    }))
                     .relative()
                     .flex_1()
                     .flex()
                     .items_center()
                     .gap_2()
                     .h(px(32.))
-                    .child(input_target)
+                    .children(input_target)
                     .px_3()
                     .rounded_md()
                     .bg(rgb(SURFACE))
@@ -2071,7 +2219,7 @@ impl AffinityApp {
                             .child(if empty {
                                 "Type to filter by name or PID…".to_string()
                             } else {
-                                format!("{}▏", self.filter)
+                                format!("{}{}", self.filter, if typing { "▏" } else { "" })
                             }),
                     )
                     .child(
@@ -2287,7 +2435,10 @@ impl AffinityApp {
                                 Some(when) => (false, format!("rule · {when}")),
                                 None if in_front => (true, "rule · in front".into()),
                                 None if this.from_parent.contains_key(&p.pid) => (true, format!("rule · via {}", r.exe)),
-                                None => (true, "rule".into()),
+                                None => match split_key(rule_key.as_deref().unwrap_or_default()).0 {
+                                    DEFAULT_PROFILE => (true, "rule".into()),
+                                    id => (true, format!("rule · {}", this.config.profile_label(id))),
+                                },
                             }
                         });
                         // A system rule for this exe name, and how it stands:
@@ -2323,7 +2474,13 @@ impl AffinityApp {
                                 .text_color(if dim { rgb(MUTED) } else { rgb(TEXT) })
                                 .when(is_sel, |d| d.bg(rgb(SELECTED)))
                                 .when(!is_sel, |d| d.hover(|s| s.bg(rgb(HOVER))))
-                                .on_click(cx.listener(move |this, _, _, cx| this.select(ix, cx)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.picking {
+                                        this.pick_trigger(ix, cx);
+                                    } else {
+                                        this.select(ix, cx);
+                                    }
+                                }))
                                 .on_mouse_down(MouseButton::Right, {
                                     let name = p.name.clone();
                                     cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
@@ -2669,14 +2826,13 @@ impl AffinityApp {
     }
 
     /// The detail panel while a saved rule is open for editing.
-    fn render_rule_editor(&self, panel: Stateful<Div>, rule: &Rule, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_rule_editor(&self, panel: Stateful<Div>, key: &str, rule: &Rule, cx: &mut Context<Self>) -> Stateful<Div> {
         let (affinity, priority) = self.render_pickers(None, cx);
-        let key = rule.key();
         let matching = || self.matches.iter().filter(|(_, k)| **k == key).map(|(pid, _)| pid);
         let children = matching().filter(|pid| self.from_parent.contains_key(pid)).count();
         let running = match children {
-            0 => format!("{} running now", matching().count()),
-            n => format!("{} running now, plus {n} started by it", matching().count() - n),
+            0 => format!("Applies to {} running now", matching().count()),
+            n => format!("Applies to {} running now, plus {n} started by it", matching().count() - n),
         };
         let scope = match &rule.path {
             Some(p) => format!("Only {p}"),
@@ -2751,6 +2907,12 @@ impl AffinityApp {
             .child(priority)
             .child(power)
             .child(children)
+            .when(!self.config.profiles.is_empty(), |d| {
+                d.child(section(
+                    "Profile".into(),
+                    self.profile_chips("edit-in", self.edit_profile, |this, id| this.edit_profile = id, cx),
+                ))
+            })
             .child(
                 div()
                     .flex()
@@ -2758,15 +2920,15 @@ impl AffinityApp {
                     .child(button("save-rule", "Save rule", true, cx.listener(|this, _, _, cx| this.save_rule(cx))))
                     .child(button("cancel-edit", "Cancel", false, cx.listener(|this, _, _, cx| this.stop_editing(cx)))),
             )
-            .child(self.saved_rule_buttons(rule, false, cx))
+            .child(self.saved_rule_buttons(key, rule, false, cx))
     }
 
     /// Small buttons for a saved rule: Edit (unless it's already open),
     /// Disable or Enable, and Remove.
-    fn saved_rule_buttons(&self, rule: &Rule, with_edit: bool, cx: &mut Context<Self>) -> Div {
+    fn saved_rule_buttons(&self, key: &str, rule: &Rule, with_edit: bool, cx: &mut Context<Self>) -> Div {
         let small = |b: Stateful<Div>| b.px_2().py_1().text_xs();
         let on = rule.enabled;
-        let (edit_key, toggle_key, remove_key) = (rule.key(), rule.key(), rule.key());
+        let (edit_key, toggle_key, remove_key) = (key.to_string(), key.to_string(), key.to_string());
         div()
             .flex()
             .flex_wrap()
@@ -2794,7 +2956,7 @@ impl AffinityApp {
     /// disable or remove them. `None` when it has neither.
     fn render_rule_actions(&self, cx: &mut Context<Self>) -> Option<Div> {
         let pid = self.selected.as_ref()?.0;
-        let saved = self.matches.get(&pid).and_then(|k| self.config.rule(k)).cloned();
+        let saved = self.matches.get(&pid).and_then(|k| Some((k.clone(), self.config.rule(k)?.clone())));
         let system = self.selected_system_rule().cloned();
         if saved.is_none() && system.is_none() {
             return None;
@@ -2802,11 +2964,15 @@ impl AffinityApp {
         let small = |b: Stateful<Div>| b.px_2().py_1().text_xs();
         let heading = |text: String| div().text_xs().text_color(rgb(MUTED)).truncate().child(text);
         let mut col = div().flex().flex_col().gap_2();
-        if let Some(rule) = &saved {
+        if let Some((key, rule)) = &saved {
             let state = if rule.enabled { "" } else { " · disabled" };
+            let profile = match split_key(key).0 {
+                DEFAULT_PROFILE => String::new(),
+                id => format!(" · {}", self.config.profile_label(id)),
+            };
             let conditions = conditions(rule, self.system_mask);
             col = col
-                .child(heading(format!("SAVED RULE{state} · {}", rule.label())))
+                .child(heading(format!("SAVED RULE{state}{profile} · {}", rule.label())))
                 .when(!conditions.is_empty(), |d| d.child(heading(capitalize(&conditions.join(" · ")))))
                 .when(self.from_parent.contains_key(&pid), |d| {
                     d.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
@@ -2814,7 +2980,7 @@ impl AffinityApp {
                         rule.exe
                     )))
                 })
-                .child(self.saved_rule_buttons(rule, true, cx));
+                .child(self.saved_rule_buttons(key, rule, true, cx));
         }
         if let Some(rule) = system {
             let on = rule.enabled;
@@ -2865,9 +3031,11 @@ impl AffinityApp {
                 }
             }));
 
-        let editing = self.editing.as_ref().and_then(|k| self.config.rule(k)).cloned();
+        let editing = self.editing.as_ref().and_then(|k| Some((k.clone(), self.config.rule(k)?.clone())));
+        let profile = self.profile_open.and_then(|id| self.config.profile(id)).cloned();
         let panel = match (&editing, &self.selected) {
-            (Some(rule), _) => self.render_rule_editor(panel, rule, cx),
+            (Some((key, rule)), _) => self.render_rule_editor(panel, key, rule, cx),
+            (None, None) if profile.is_some() => panel.children(profile.map(|p| self.render_profile(&p, cx))),
             (None, None) => panel.child(
                 div()
                     .text_sm()
@@ -2940,6 +3108,12 @@ impl AffinityApp {
                                     d.child(div().text_xs().text_color(rgb(MUTED)).truncate().child(path))
                                 }),
                         )
+                    })
+                    .when(self.selected_writable && !self.config.profiles.is_empty(), |d| {
+                        d.child(section(
+                            "Remember in profile".into(),
+                            self.profile_chips("save-in", self.save_to, |this, id| this.save_to = id, cx),
+                        ))
                     })
                     .when_some(self.render_rule_actions(cx), |d, actions| d.child(actions))
             }
@@ -3147,87 +3321,96 @@ impl AffinityApp {
         div().flex().flex_col().gap_2().child(header).child(body)
     }
 
+    /// One profile's rules, as rows that open the editor.
+    fn render_rule_rows(&self, profile: u32, rules: &[Rule], cx: &mut Context<Self>) -> Div {
+        div().flex().flex_col().gap_1().children(rules.iter().map(|r| {
+            let key = rule_key(profile, r);
+            let summary = [
+                r.affinity.map(|m| format!("Cores {}", format_mask(m as usize, self.system_mask))),
+                r.priority.map(|p| p.label().to_string()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+            let conditions = conditions(r, self.system_mask);
+            let problem = if self.rule_needs_helper(&key) {
+                Some("Can't change it directly: make it a system rule".to_string())
+            } else {
+                self.rule_problem(&key)
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(if self.editing.as_deref() == Some(key.as_str()) { SELECTED } else { SURFACE }))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("edit-{key}")))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .cursor_pointer()
+                        .on_click({
+                            let key = key.clone();
+                            cx.listener(move |this, _, _, cx| this.edit_rule(key.clone(), cx))
+                        })
+                        .on_mouse_down(MouseButton::Right, {
+                            let (key, name) = (key.clone(), r.label().to_string());
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                this.open_rule_menu(Some(key.clone()), None, None, name.clone(), ev.position, cx)
+                            })
+                        })
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(if r.enabled { TEXT } else { MUTED }))
+                                .truncate()
+                                .child(r.label().to_string()),
+                        )
+                        .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(if r.enabled {
+                            summary
+                        } else {
+                            format!("Disabled · {summary}")
+                        }))
+                        .when(!conditions.is_empty(), |d| {
+                            let text = capitalize(&conditions.join(" · "));
+                            d.child(div().text_xs().text_color(rgb(MUTED)).truncate().child(text))
+                        })
+                        .when_some(problem, |d, text| {
+                            d.child(div().text_xs().text_color(rgb(ERROR)).truncate().child(text))
+                        }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("rm-{key}")))
+                        .px_2()
+                        .rounded_sm()
+                        .text_color(rgb(MUTED))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(ERROR)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_rule(key.clone(), cx)))
+                        .child("✕"),
+                )
+        }))
+    }
+
     fn render_rules(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = if self.config.rules.is_empty() {
+        let count: usize = self.config.rule_sets().map(|(_, rules)| rules.len()).sum();
+        let hint = (count == 0).then(|| {
             div()
                 .text_xs()
                 .text_color(rgb(MUTED))
                 .child("“Apply & remember” saves a rule. Rules are re-applied whenever that program starts.")
+        });
+        let body = if self.config.profiles.is_empty() {
+            self.render_rule_rows(DEFAULT_PROFILE, &self.config.rules, cx)
         } else {
-            div().flex().flex_col().gap_1().children(self.config.rules.iter().map(|r| {
-                let key = r.key();
-                let summary = [
-                    r.affinity.map(|m| format!("Cores {}", format_mask(m as usize, self.system_mask))),
-                    r.priority.map(|p| p.label().to_string()),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · ");
-                let conditions = conditions(r, self.system_mask);
-                let problem = if self.rule_needs_helper(&key) {
-                    Some("Can't change it directly: make it a system rule".to_string())
-                } else {
-                    self.rule_problem(&key)
-                };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(if self.editing.as_deref() == Some(key.as_str()) { SELECTED } else { SURFACE }))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("edit-{key}")))
-                            .flex_1()
-                            .min_w(px(0.))
-                            .cursor_pointer()
-                            .on_click({
-                                let key = key.clone();
-                                cx.listener(move |this, _, _, cx| this.edit_rule(key.clone(), cx))
-                            })
-                            .on_mouse_down(MouseButton::Right, {
-                                let (key, name) = (key.clone(), r.label().to_string());
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    this.open_rule_menu(Some(key.clone()), None, None, name.clone(), ev.position, cx)
-                                })
-                            })
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(if r.enabled { TEXT } else { MUTED }))
-                                    .truncate()
-                                    .child(r.label().to_string()),
-                            )
-                            .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(if r.enabled {
-                                summary
-                            } else {
-                                format!("Disabled · {summary}")
-                            }))
-                            .when(!conditions.is_empty(), |d| {
-                                let text = capitalize(&conditions.join(" · "));
-                                d.child(div().text_xs().text_color(rgb(MUTED)).truncate().child(text))
-                            })
-                            .when_some(problem, |d, text| {
-                                d.child(div().text_xs().text_color(rgb(ERROR)).truncate().child(text))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("rm-{key}")))
-                            .px_2()
-                            .rounded_sm()
-                            .text_color(rgb(MUTED))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(ERROR)))
-                            .on_click(cx.listener(move |this, _, _, cx| this.remove_rule(key.clone(), cx)))
-                            .child("✕"),
-                    )
-            }))
+            self.render_profile_list(cx)
         };
         let header = div()
             .flex()
@@ -3237,7 +3420,7 @@ impl AffinityApp {
                 div()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child(format!("SAVED RULES ({})", self.config.rules.len())),
+                    .child(format!("SAVED RULES ({count})")),
             )
             .child(
                 div()
@@ -3256,7 +3439,14 @@ impl AffinityApp {
                         cx.listener(|this, _, _, cx| this.set_rules_enabled(!this.config.rules_enabled, cx)),
                     )),
             );
-        div().flex().flex_col().gap_2().child(header).child(body)
+        div().flex().flex_col().gap_2().child(header).children(hint).child(body).child(
+            div().flex().child(
+                button("new-profile", "+ New profile", false, cx.listener(|this, _, _, cx| this.add_profile(cx)))
+                    .px_2()
+                    .py_1()
+                    .text_xs(),
+            ),
+        )
     }
 }
 
@@ -3270,7 +3460,7 @@ impl EntityInputHandler for AffinityApp {
     ) -> Option<String> {
         let bytes = self.bytes_from_utf16(&range);
         *adjusted_range = Some(self.byte_to_utf16(bytes.start)..self.byte_to_utf16(bytes.end));
-        Some(self.filter[bytes].to_string())
+        Some(self.typed()[bytes].to_string())
     }
 
     fn selected_text_range(
@@ -3279,7 +3469,7 @@ impl EntityInputHandler for AffinityApp {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let end = self.byte_to_utf16(self.filter.len());
+        let end = self.byte_to_utf16(self.typed().len());
         Some(UTF16Selection { range: end..end, reversed: false })
     }
 
@@ -3302,7 +3492,7 @@ impl EntityInputHandler for AffinityApp {
     ) {
         let range = self.target_range(range);
         self.marked = None;
-        self.set_filter_range(range, text, cx);
+        self.set_typed_range(range, text, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -3315,7 +3505,7 @@ impl EntityInputHandler for AffinityApp {
     ) {
         let range = self.target_range(range);
         let start = range.start;
-        self.set_filter_range(range, new_text, cx);
+        self.set_typed_range(range, new_text, cx);
         let end = start + new_text.chars().filter(|c| !c.is_control()).map(char::len_utf8).sum::<usize>();
         self.marked = (end > start).then_some(start..end);
     }
@@ -3327,7 +3517,7 @@ impl EntityInputHandler for AffinityApp {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        // Good enough to place the IME candidate window under the search box.
+        // Good enough to place the IME candidate window under the box.
         Some(element_bounds)
     }
 
@@ -3337,7 +3527,7 @@ impl EntityInputHandler for AffinityApp {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.byte_to_utf16(self.filter.len()))
+        Some(self.byte_to_utf16(self.typed().len()))
     }
 }
 
@@ -3503,7 +3693,7 @@ fn section(title: String, body: impl IntoElement) -> Div {
 
 fn chip(
     id: impl Into<gpui::ElementId>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
@@ -3523,7 +3713,7 @@ fn chip(
                 .hover(|s| s.bg(rgb(HOVER)).text_color(rgb(TEXT)))
         })
         .on_click(on_click)
-        .child(label)
+        .child(label.into())
 }
 
 fn button(

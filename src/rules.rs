@@ -4,8 +4,9 @@
 
 use affinity_helper::{restore_value, same_path};
 
-use crate::config::Rule;
+use crate::config::{Config, Rule, rule_key};
 use crate::proc::{Priority, format_mask};
+use crate::profiles::Activity;
 
 /// What a rule wants a process to have. `None` parts are left alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,11 +75,61 @@ pub fn wants_path(rules: &[Rule], exe: &str) -> bool {
     rules.iter().any(|r| r.path.is_some() && r.exe.eq_ignore_ascii_case(exe))
 }
 
+/// The same for every profile, on or off, and the programs that turn
+/// profiles on.
+pub fn any_wants_path(config: &Config, exe: &str) -> bool {
+    config.rule_sets().any(|(_, rules)| wants_path(rules, exe))
+        || config.profiles.iter().flat_map(|p| &p.triggers).any(|t| t.path.is_some() && t.exe.eq_ignore_ascii_case(exe))
+}
+
 /// The rule for a process. A rule for its full path wins over one for its
 /// exe name, being more specific.
 pub fn find<'a>(rules: &'a [Rule], exe: &str, path: Option<&str>) -> Option<&'a Rule> {
     path.and_then(|p| rules.iter().find(|r| r.path.as_deref().is_some_and(|rp| same_path(rp, p))))
         .or_else(|| rules.iter().find(|r| r.path.is_none() && r.exe.eq_ignore_ascii_case(exe)))
+}
+
+/// The rules of every profile that's on, strongest profile first, and the
+/// power source their conditions depend on.
+pub struct Sets<'a> {
+    sets: Vec<(u32, &'a [Rule])>,
+    on_battery: bool,
+}
+
+/// A rule and the profile it's from.
+#[derive(Clone, Copy)]
+pub struct Found<'a> {
+    pub profile: u32,
+    pub rule: &'a Rule,
+}
+
+impl Found<'_> {
+    pub fn key(&self) -> String {
+        rule_key(self.profile, self.rule)
+    }
+}
+
+impl<'a> Sets<'a> {
+    pub fn new(config: &'a Config, activity: &Activity, on_battery: bool) -> Self {
+        Self { sets: config.rule_sets().filter(|(id, _)| activity.is_on(*id)).collect(), on_battery }
+    }
+
+    /// The rule for a process: that of the strongest profile with a rule
+    /// for it that applies right now. A turned-off rule, or one waiting for
+    /// its power source, leaves the process to the profiles below. If no
+    /// profile's rule applies, the strongest one that matches is returned,
+    /// to show why nothing is applied.
+    pub fn find(&self, exe: &str, path: Option<&str>) -> Option<Found<'a>> {
+        let matching = || {
+            self.sets.iter().filter_map(|(profile, rules)| Some(Found { profile: *profile, rule: find(rules, exe, path)? }))
+        };
+        matching().find(|f| f.rule.enabled && f.rule.power.met(self.on_battery)).or_else(|| matching().next())
+    }
+
+    /// Whether any rule covers child processes.
+    pub fn any_children(&self) -> bool {
+        self.sets.iter().any(|(_, rules)| rules.iter().any(|r| r.children))
+    }
 }
 
 /// How a process differs from its target, or `None` if it matches. Values
@@ -112,9 +163,93 @@ pub fn drift(
 }
 
 #[cfg(test)]
+impl<'a> Sets<'a> {
+    /// Just the Default profile, with these rules.
+    pub fn only(rules: &'a [Rule]) -> Self {
+        Self { sets: vec![(crate::config::DEFAULT_PROFILE, rules)], on_battery: false }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, Front, Power};
+    use crate::config::{DEFAULT_PROFILE, Front, Mode, Power, Profile, Trigger, split_key};
+
+    /// Default (cores 0), and above it "Low" and, strongest, "High".
+    fn with_profiles(high: Vec<Rule>, low: Vec<Rule>) -> Config {
+        let profile = |id, name: &str, rules| Profile { id, name: name.into(), mode: Mode::On, triggers: vec![], rules };
+        Config {
+            rules: vec![rule("game.exe", None, 1), rule("chat.exe", None, 1)],
+            profiles: vec![profile(7, "High", high), profile(3, "Low", low)],
+            ..Default::default()
+        }
+    }
+
+    fn on(config: &Config) -> Activity {
+        let mut a = Activity::default();
+        a.update(&config.profiles, |_| false, std::time::Instant::now());
+        a
+    }
+
+    #[test]
+    fn the_strongest_profile_wins_per_program() {
+        let mut c = with_profiles(vec![rule("game.exe", None, 2)], vec![rule("game.exe", None, 4), rule("music.exe", None, 4)]);
+        let find = |c: &Config, exe| Sets::new(c, &on(c), false).find(exe, None).map(|f| (f.profile, f.rule.affinity));
+        assert_eq!(find(&c, "game.exe"), Some((7, Some(2))));
+        assert_eq!(find(&c, "music.exe"), Some((3, Some(4))), "weaker profiles still cover the rest");
+        assert_eq!(find(&c, "chat.exe"), Some((DEFAULT_PROFILE, Some(1))));
+        c.profiles[0].mode = Mode::Off;
+        assert_eq!(find(&c, "game.exe"), Some((3, Some(4))));
+        c.profiles.swap(0, 1);
+        c.profiles[1].mode = Mode::On;
+        assert_eq!(find(&c, "game.exe"), Some((3, Some(4))), "the order decides");
+    }
+
+    #[test]
+    fn a_rule_that_does_not_apply_leaves_it_to_weaker_profiles() {
+        let mut c = with_profiles(vec![rule("game.exe", None, 2), rule("tool.exe", None, 2)], vec![]);
+        c.profiles[0].rules[0].enabled = false;
+        c.profiles[0].rules[1].power = Power::Battery;
+        let find = |c: &Config, exe, battery| Sets::new(c, &on(c), battery).find(exe, None).map(|f| f.profile);
+        assert_eq!(find(&c, "game.exe", false), Some(DEFAULT_PROFILE));
+        // Nothing weaker: still found, to show that it's waiting.
+        assert_eq!(find(&c, "tool.exe", false), Some(7));
+        c.rules.push(rule("tool.exe", None, 1));
+        assert_eq!(find(&c, "tool.exe", false), Some(DEFAULT_PROFILE));
+        assert_eq!(find(&c, "tool.exe", true), Some(7));
+    }
+
+    #[test]
+    fn keys_tell_profiles_apart() {
+        let mut c = with_profiles(vec![rule("game.exe", None, 2)], vec![]);
+        let path = rule("game.exe", Some(r"\\server/share\game.exe"), 8);
+        for (id, r) in [(DEFAULT_PROFILE, &c.rules[0]), (7, &c.rules[0]), (7, &path), (DEFAULT_PROFILE, &path)] {
+            assert_eq!(split_key(&rule_key(id, r)), (id, r.key().as_str()));
+        }
+        assert_eq!(c.rule("exe:game.exe").unwrap().affinity, Some(1));
+        assert_eq!(c.rule("7/exe:game.exe").unwrap().affinity, Some(2));
+        assert!(c.rule("3/exe:game.exe").is_none() && c.rule("9/exe:game.exe").is_none());
+        c.upsert(3, rule("game.exe", None, 4));
+        c.remove_rule("7/exe:game.exe");
+        assert!(c.rule("7/exe:game.exe").is_none() && c.rule("3/exe:game.exe").is_some());
+        assert_eq!(c.rules.len(), 2);
+    }
+
+    #[test]
+    fn profiles_survive_saving_and_old_configs_load() {
+        let mut c = with_profiles(vec![rule("game.exe", None, 2)], vec![]);
+        c.profiles[0].triggers =
+            vec![Trigger { exe: "game.exe".into(), path: None }, Trigger { exe: "a.exe".into(), path: Some(r"C:\a.exe".into()) }];
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.profiles, c.profiles);
+        let old: Config = serde_json::from_str(r#"{"rules":[]}"#).unwrap();
+        assert!(old.profiles.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("profiles"), "older versions see no change");
+
+        let t = &c.profiles[0].triggers;
+        assert!(t[0].matches("GAME.exe", None) && !t[0].matches("other.exe", None));
+        assert!(t[1].matches("a.exe", Some(r"c:\A.exe")) && !t[1].matches("a.exe", None));
+    }
 
     fn rule(exe: &str, path: Option<&str>, affinity: u64) -> Rule {
         Rule {
@@ -264,9 +399,9 @@ mod tests {
         assert_eq!(path.label(), r"D:\Games\Game.exe");
 
         let mut config = Config::default();
-        config.upsert(name.clone());
-        config.upsert(path.clone());
-        config.upsert(Rule { affinity: Some(2), ..name.clone() });
+        config.upsert(DEFAULT_PROFILE, name.clone());
+        config.upsert(DEFAULT_PROFILE, path.clone());
+        config.upsert(DEFAULT_PROFILE, Rule { affinity: Some(2), ..name.clone() });
         assert_eq!(config.rules.len(), 2);
         assert_eq!(config.rule(&name.key()).unwrap().affinity, Some(2));
     }
