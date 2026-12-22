@@ -16,8 +16,8 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{
     AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeNameW, LookupPrivilegeValueW,
     PSECURITY_DESCRIPTOR, SE_CHANGE_NOTIFY_NAME, SE_INC_BASE_PRIORITY_NAME, SE_PRIVILEGE_REMOVED,
-    SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
-    TokenPrivileges, TokenUser,
+    SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION_TYPE, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    TokenElevationType, TokenElevationTypeFull, TokenPrivileges, TokenUser,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -28,7 +28,8 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, EVENT_SYSTEM_FOREGROUND, FindWindowExW, GetClassNameW, GetForegroundWindow,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_HIDE, SW_SHOW, ShowWindow, WINEVENT_OUTOFCONTEXT,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, MB_ICONINFORMATION, MB_OK, MessageBoxW, SW_HIDE, SW_SHOW,
+    SW_SHOWNORMAL, ShowWindow, WINEVENT_OUTOFCONTEXT,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -93,6 +94,32 @@ impl Drop for Token {
 /// Shares the helper's check, so the app and the helper can't disagree.
 pub fn is_elevated() -> bool {
     affinity_helper::elevation().unwrap_or(false)
+}
+
+/// True when someone chose to run Affinity as administrator, through UAC.
+/// False with UAC off or in the built-in Administrator account: there every
+/// program is elevated, so there's no unelevated way to run, and nothing
+/// less trusted to keep out.
+pub fn run_as_administrator() -> bool {
+    let Some(token) = Token::open(TOKEN_QUERY) else { return false };
+    let mut kind = TOKEN_ELEVATION_TYPE::default();
+    let mut len = 0;
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevationType,
+            Some((&raw mut kind).cast()),
+            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut len,
+        )
+    }
+    .is_ok()
+        && kind == TokenElevationTypeFull
+}
+
+/// A plain message box, for before there's a window.
+pub fn show_message(text: &str) {
+    unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(WINDOW_TITLE), MB_OK | MB_ICONINFORMATION) };
 }
 
 /// Privileges Affinity may use. Everything else is removed from the token at
@@ -235,7 +262,8 @@ pub fn run_elevated(exe: &Path, args: &[String]) -> Result<Option<u32>, String> 
         lpVerb: w!("runas"),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
-        nShow: SW_HIDE.0,
+        // Only set-rules shows anything: its question (helper/src/confirm.rs).
+        nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
     match unsafe { ShellExecuteExW(&mut info) } {
@@ -253,35 +281,6 @@ pub fn run_elevated(exe: &Path, args: &[String]) -> Result<Option<u32>, String> 
         let _ = CloseHandle(info.hProcess);
         read.map_err(|e| e.message())?;
         Ok(Some(code))
-    }
-}
-
-/// Start `exe` as administrator (the UAC prompt) without waiting for it.
-/// `Ok(false)` if the user said no at the prompt.
-pub fn run_elevated_nowait(exe: &Path, args: &[String]) -> Result<bool, String> {
-    let _com = Com::init();
-    let file = HSTRING::from(exe.as_os_str());
-    let params = HSTRING::from(args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" "));
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
-        lpVerb: w!("runas"),
-        lpFile: PCWSTR(file.as_ptr()),
-        lpParameters: PCWSTR(params.as_ptr()),
-        nShow: SW_SHOW.0,
-        ..Default::default()
-    };
-    match unsafe { ShellExecuteExW(&mut info) } {
-        Ok(()) => {
-            if !info.hProcess.is_invalid() {
-                unsafe {
-                    let _ = CloseHandle(info.hProcess);
-                }
-            }
-            Ok(true)
-        }
-        Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(false),
-        Err(e) => Err(e.message()),
     }
 }
 
@@ -470,6 +469,17 @@ mod tests {
         assert!(after.iter().all(|p| allowed.contains(&p.as_str())), "still held: {after:?}");
         assert_eq!(before.len() - after.len(), removed, "before: {before:?}");
         assert!(after.iter().any(|p| p == "SeChangeNotifyPrivilege"));
+    }
+
+    /// The query must work, and only ever say yes for an elevated process.
+    #[test]
+    fn run_as_administrator_implies_elevated() {
+        assert!(!run_as_administrator() || is_elevated());
+        // Elevated by choice or not, it must agree with the token's kind.
+        let token = Token::open(TOKEN_QUERY).unwrap();
+        let (mut kind, mut len) = (TOKEN_ELEVATION_TYPE::default(), 0);
+        unsafe { GetTokenInformation(token.0, TokenElevationType, Some((&raw mut kind).cast()), 4, &mut len) }.unwrap();
+        assert!((1..=3).contains(&kind.0), "elevation type {}", kind.0);
     }
 
     #[test]

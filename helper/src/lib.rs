@@ -7,10 +7,12 @@
 //! `HKLM\SOFTWARE`), so every change to a system rule needs a UAC prompt and
 //! nothing a standard process writes can steer the helper.
 
+pub mod download;
 pub mod drift;
 pub mod log;
 pub mod presence;
 pub mod reg;
+pub mod service;
 pub mod task;
 
 /// Whether this process runs with an elevated (administrator) token.
@@ -41,15 +43,21 @@ pub fn elevation() -> windows::core::Result<bool> {
 }
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// File name of the helper exe, next to `Affinity.exe` and once installed.
+/// File name of the helper exe, next to `Affinity.exe` in Program Files.
 pub const HELPER_EXE: &str = "affinity-helper.exe";
 /// Folder in Program Files the helper (and the installer) installs into.
 /// Not "Affinity": that folder belongs to Serif's Affinity apps.
 pub const INSTALL_DIR: &str = "AffinityTool";
-/// The helper's log, in its install folder.
+/// Folder inside the install folder that updates are downloaded to.
+pub const UPDATE_DIR: &str = "update";
+/// Folder inside the install folder for the service's log: the only place on
+/// disk it can write to.
+pub const LOG_DIR: &str = "log";
 pub const HELPER_LOG: &str = "helper.log";
-/// Task Scheduler task that runs the helper as SYSTEM.
-pub const TASK_NAME: &str = "AffinityTool system helper";
+/// What administrators approved: the elevated commands' log, in the install
+/// folder itself. The service can't write there, so nothing that happens to
+/// it, or that fills its log, can touch this record.
+pub const COMMANDS_LOG: &str = "commands.log";
 
 /// Program Files, as Windows records it (not from the environment, which
 /// whoever started the process controls).
@@ -69,13 +77,33 @@ pub fn install_dir() -> Option<std::path::PathBuf> {
     program_files().map(|p| p.join(INSTALL_DIR))
 }
 
+/// The elevated commands' log file.
+pub fn commands_log() -> Option<std::path::PathBuf> {
+    install_dir().map(|d| d.join(COMMANDS_LOG))
+}
+
+/// A CPU mask as core numbers: "0, 1, 14".
+pub fn core_list(mask: u64) -> String {
+    (0..64).filter(|i| mask >> i & 1 == 1).map(|i: u32| i.to_string()).collect::<Vec<_>>().join(", ")
+}
+
+/// Characters that don't show, or that change the order the others show in.
+/// A path with one can look like a different path.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+        || (c != ' ' && c.is_whitespace())
+}
+
 /// When the helper runs. Stored with the rules in HKLM, so changing it
 /// needs administrator approval, like a rule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
-    /// The default: only while Affinity is running (in any session). No
-    /// boot trigger; Affinity starts the task when it opens, and the helper
-    /// exits soon after the last Affinity closes.
+    /// The default: only while Affinity is running (in any session).
+    /// Affinity starts the service when it opens, and the helper exits soon
+    /// after the last Affinity closes.
     #[default]
     WithApp,
     /// From boot, before anyone logs on, until turned off.
@@ -261,7 +289,12 @@ impl SystemRule {
         if p.chars().any(|c| c.is_control() || matches!(c, '|' | '"' | '/' | '*' | '?' | '<' | '>')) {
             return Err(format!("path has characters a path can't have: {p}"));
         }
-        if p.split('\\').any(|seg| seg == "." || seg == ".." || seg.is_empty()) {
+        if p.chars().any(is_invisible) {
+            return Err(format!("path has invisible characters, which can make it look like another: {p}"));
+        }
+        // Including names ending in a space or dot, which Windows' own
+        // programs hide or drop: `C:\Windows \` isn't `C:\Windows\`.
+        if p.split('\\').any(|seg| seg.is_empty() || seg.ends_with(['.', ' ']) || seg.starts_with(' ')) {
             return Err(format!("path isn't in its plain form: {p}"));
         }
         if !p.to_lowercase().ends_with(".exe") {
@@ -330,8 +363,8 @@ impl RuleStatus {
     }
 }
 
-/// Exit codes of the helper's install, uninstall and set-rules commands.
-/// The app runs those elevated and reads the code back.
+/// Exit codes of the helper's commands. The app runs those elevated and
+/// reads the code back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
     Ok = 0,
@@ -339,10 +372,14 @@ pub enum Exit {
     NotAdmin = 3,
     BadRule = 4,
     UnsafeLocation = 5,
-    Copy = 6,
     Registry = 7,
-    Task = 8,
+    Service = 8,
     Privileges = 9,
+    NotInstalled = 10,
+    Download = 11,
+    Installer = 12,
+    Declined = 13,
+    ManyChanges = 14,
 }
 
 impl Exit {
@@ -353,10 +390,14 @@ impl Exit {
             Exit::NotAdmin,
             Exit::BadRule,
             Exit::UnsafeLocation,
-            Exit::Copy,
             Exit::Registry,
-            Exit::Task,
+            Exit::Service,
             Exit::Privileges,
+            Exit::NotInstalled,
+            Exit::Download,
+            Exit::Installer,
+            Exit::Declined,
+            Exit::ManyChanges,
         ]
         .into_iter()
         .find(|e| *e as u32 == code)
@@ -368,11 +409,15 @@ impl Exit {
             Exit::Usage => "the helper didn't understand the request (version mismatch?)",
             Exit::NotAdmin => "the helper needs administrator rights for this",
             Exit::BadRule => "a rule was rejected by the helper's safety limits",
-            Exit::UnsafeLocation => "the helper's install folder can be changed by non-administrators, so it refused to install there",
-            Exit::Copy => "couldn't copy the helper into Program Files",
+            Exit::UnsafeLocation => "the helper's folder or settings can be changed by non-administrators, so it refused",
             Exit::Registry => "couldn't write the helper's settings to the registry",
-            Exit::Task => "couldn't set up the helper's Task Scheduler task",
-            Exit::Privileges => "couldn't reduce the helper's privileges, so it stopped",
+            Exit::Service => "couldn't set up or start the helper's Windows service",
+            Exit::Privileges => "couldn't reduce the helper's privileges or access, so it stopped",
+            Exit::NotInstalled => "this only works with the helper Affinity's installer puts in Program Files",
+            Exit::Download => "couldn't download the update, or it didn't pass its checks",
+            Exit::Installer => "couldn't start the downloaded installer",
+            Exit::Declined => "the change wasn't approved",
+            Exit::ManyChanges => "it was asked for more than one change at once; the rules may have changed meanwhile, so try again",
         }
     }
 }
@@ -470,11 +515,19 @@ mod tests {
             r"C:\x.exe|0x1",
             r"C:\x.exe|0x1|-|extra",
             r"C:\x.exe|0x1|-|off|more",
+            // Looks like another path.
+            r"C:\Windows \System32\audiodg.exe|0x1|-",
+            r"C:\Windows.\System32\audiodg.exe|0x1|-",
+            "C:\\a\u{202e}exe.txt.exe|0x1|-",
+            "C:\\audio\u{200b}dg.exe|0x1|-",
+            "C:\\Program\u{a0}Files\\x.exe|0x1|-",
         ];
         for line in bad {
             assert!(SystemRule::parse(line).is_err(), "accepted: {line}");
         }
         assert!(SystemRule::parse(r"C:\x.exe|0x1|-").is_ok());
+        assert!(SystemRule::parse(r"C:\Program Files (x86)\Ünï 1.2\x y.exe|0x1|-").is_ok());
+        assert_eq!(core_list(0xc001), "0, 14, 15");
     }
 
     #[test]

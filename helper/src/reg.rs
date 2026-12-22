@@ -1,16 +1,24 @@
-//! `HKLM\SOFTWARE\AffinityTool`: system rules (written by the elevated
-//! `set-rules` command) and the helper's status (written by the helper).
-//! Anyone can read it; only administrators and SYSTEM can write it.
+//! `HKLM\SOFTWARE\AffinityTool`: system rules and settings, written by the
+//! helper's elevated commands. Its `State` subkey: what the helper reports
+//! back. Anyone can read both. Only administrators can write the first; the
+//! service can only write the second (see `service.rs`), so not even a
+//! hijacked helper could change its own rules.
 
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
 use windows::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, REG_MULTI_SZ, REG_QWORD, REG_SZ, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_QWORD, RRF_RT_REG_SZ,
-    RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_SET_VALUE, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SZ,
+    REG_VALUE_TYPE, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_QWORD, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW,
+    RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetKeySecurity, RegSetValueExW,
 };
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
-use windows::core::HSTRING;
+use windows::core::{HSTRING, PCWSTR};
+
+use crate::service::{SERVICE_SID, with_descriptor};
 
 pub const KEY: &str = r"SOFTWARE\AffinityTool";
+/// What the helper writes: `VALUE_STATUS` and `VALUE_HEARTBEAT`.
+pub const STATE_KEY: &str = r"SOFTWARE\AffinityTool\State";
 /// REG_MULTI_SZ: one `SystemRule::to_line` per string.
 pub const VALUE_RULES: &str = "Rules";
 /// REG_MULTI_SZ: one `RuleStatus::to_line` per rule, written by the helper.
@@ -24,9 +32,29 @@ pub const VALUE_MODE: &str = "Mode";
 /// REG_SZ: full path of the installed helper exe.
 pub const VALUE_EXE: &str = "HelperPath";
 
+/// The key a value lives in.
+fn key_of(name: &str) -> &'static str {
+    if [VALUE_STATUS, VALUE_HEARTBEAT].contains(&name) { STATE_KEY } else { KEY }
+}
+
+/// An open key, closed on drop.
+struct Key(HKEY);
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+fn check(rc: WIN32_ERROR) -> Result<(), String> {
+    if rc == ERROR_SUCCESS { Ok(()) } else { Err(rc.to_hresult().message()) }
+}
+
 /// Raw bytes of a value, or `None` if it (or the key) doesn't exist.
 fn read_raw(name: &str, flags: windows::Win32::System::Registry::REG_ROUTINE_FLAGS) -> Option<Vec<u8>> {
-    let (key, value) = (HSTRING::from(KEY), HSTRING::from(name));
+    let (key, value) = (HSTRING::from(key_of(name)), HSTRING::from(name));
     unsafe {
         let mut size = 0u32;
         if RegGetValueW(HKEY_LOCAL_MACHINE, &key, &value, flags, None, None, Some(&mut size)) != ERROR_SUCCESS {
@@ -75,28 +103,65 @@ pub fn read_qword(name: &str) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(..8)?.try_into().ok()?))
 }
 
-fn write_raw(name: &str, kind: u32, data: &[u8]) -> Result<(), String> {
-    let rc = unsafe {
-        RegSetKeyValueW(
-            HKEY_LOCAL_MACHINE,
-            &HSTRING::from(KEY),
-            &HSTRING::from(name),
-            kind,
-            Some(data.as_ptr().cast()),
-            data.len() as u32,
-        )
-    };
-    if rc == ERROR_SUCCESS { Ok(()) } else { Err(rc.to_hresult().message()) }
+/// Asks for the right to set values and nothing more, which is all the
+/// service has. The key must exist (`prepare`).
+fn write_raw(name: &str, kind: REG_VALUE_TYPE, data: &[u8]) -> Result<(), String> {
+    let mut key = HKEY::default();
+    unsafe {
+        check(RegOpenKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(key_of(name)), None, KEY_SET_VALUE, &mut key))?;
+        let key = Key(key);
+        check(RegSetValueExW(key.0, &HSTRING::from(name), None, kind, Some(data)))
+    }
+}
+
+/// Administrators and SYSTEM: everything. Everyone else, apps in containers
+/// included: read. `KA` is full access, `KR` read.
+fn settings_sddl() -> String {
+    "D:P(A;CI;KA;;;BA)(A;CI;KA;;;SY)(A;CI;KR;;;BU)(A;CI;KR;;;AC)".into()
+}
+
+/// The same, plus reading and setting values (0x2001b) for the service.
+fn state_sddl() -> String {
+    format!("D:P(A;;KA;;;BA)(A;;KA;;;SY)(A;;KR;;;BU)(A;;KR;;;AC)(A;;0x2001b;;;{SERVICE_SID})")
+}
+
+/// Create both keys if needed and set their permissions, rather than rely
+/// on what they inherit. Also clears the status older helpers kept next to
+/// the rules. Needs administrator.
+pub fn prepare() -> Result<(), String> {
+    for (path, sddl) in [(KEY, settings_sddl()), (STATE_KEY, state_sddl())] {
+        let mut key = HKEY::default();
+        unsafe {
+            check(RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                &HSTRING::from(path),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_ALL_ACCESS,
+                None,
+                &mut key,
+                None,
+            ))?;
+            let key = Key(key);
+            with_descriptor(&sddl, |sd| {
+                check(RegSetKeySecurity(key.0, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd))
+            })?;
+        }
+    }
+    for old in [VALUE_STATUS, VALUE_HEARTBEAT] {
+        let _ = unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(KEY), &HSTRING::from(old)) };
+    }
+    Ok(())
 }
 
 fn to_bytes(w: &[u16]) -> Vec<u8> {
     w.iter().flat_map(|c| c.to_le_bytes()).collect()
 }
 
-/// Creates the key if it doesn't exist. Needs administrator or SYSTEM.
 pub fn write_string(name: &str, value: &str) -> Result<(), String> {
     let w: Vec<u16> = value.encode_utf16().chain([0]).collect();
-    write_raw(name, REG_SZ.0, &to_bytes(&w))
+    write_raw(name, REG_SZ, &to_bytes(&w))
 }
 
 pub fn write_multi(name: &str, values: &[String]) -> Result<(), String> {
@@ -109,11 +174,22 @@ pub fn write_multi(name: &str, values: &[String]) -> Result<(), String> {
     if values.is_empty() {
         w.push(0);
     }
-    write_raw(name, REG_MULTI_SZ.0, &to_bytes(&w))
+    write_raw(name, REG_MULTI_SZ, &to_bytes(&w))
 }
 
 pub fn write_qword(name: &str, value: u64) -> Result<(), String> {
-    write_raw(name, REG_QWORD.0, &value.to_le_bytes())
+    write_raw(name, REG_QWORD, &value.to_le_bytes())
+}
+
+/// Whether this process could change its own rules. The service must not be
+/// able to, even as SYSTEM (see `service.rs`).
+pub fn can_change_settings() -> bool {
+    let mut key = HKEY::default();
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(KEY), None, KEY_SET_VALUE, &mut key) };
+    if rc == ERROR_SUCCESS {
+        drop(Key(key));
+    }
+    rc == ERROR_SUCCESS
 }
 
 /// Remove the key and everything in it. Not having one counts as success.
@@ -128,4 +204,25 @@ pub fn delete_key() -> Result<(), String> {
 pub fn now_filetime() -> u64 {
     let ft = unsafe { GetSystemTimeAsFileTime() };
     (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The service may write its status, never its rules or settings.
+    #[test]
+    fn only_the_state_key_grants_the_service_anything() {
+        for sddl in [settings_sddl(), state_sddl()] {
+            with_descriptor(&sddl, |_| Ok(())).unwrap();
+            assert!(sddl.starts_with("D:P"), "inherits: {sddl}");
+        }
+        assert!(!settings_sddl().contains(SERVICE_SID));
+        assert!(state_sddl().contains(&format!("(A;;0x2001b;;;{SERVICE_SID})")));
+        for name in [VALUE_RULES, VALUE_MODE, VALUE_VERSION, VALUE_EXE] {
+            assert_eq!(key_of(name), KEY);
+        }
+        assert_eq!(key_of(VALUE_STATUS), STATE_KEY);
+        assert_eq!(key_of(VALUE_HEARTBEAT), STATE_KEY);
+    }
 }

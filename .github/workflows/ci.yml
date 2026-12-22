@@ -24,7 +24,7 @@ env:
   # (Cargo caps lints for dependencies, so their warnings don't count.)
   # crt-static links the C runtime into both exes; it repeats
   # .cargo/config.toml, which RUSTFLAGS replaces.
-  RUSTFLAGS: -D warnings -C target-feature=+crt-static
+  RUSTFLAGS: -D warnings -C target-feature=+crt-static -C control-flow-guard
 
 jobs:
   # Decides whether anything that reaches a build changed. Only files on
@@ -251,8 +251,9 @@ jobs:
           path: build
 
       # Two downloads: an installer (Program Files, Start menu, uninstaller)
-      # and a portable zip. The system helper has to sit next to Affinity.exe
-      # for its "System helper" switch, so the portable build is a zip.
+      # and a portable zip. The zip leaves out the system helper on purpose:
+      # it only sets itself up from Program Files, because anywhere else its
+      # exe could be swapped after the UAC prompt was approved.
       - name: Package
         if: steps.release.outputs.exists == 'false'
         run: |
@@ -262,7 +263,6 @@ jobs:
 
           $stage = New-Item -ItemType Directory "dist/Affinity-$tag-portable"
           Copy-Item build/target/release/affinity_tool.exe "$stage/Affinity.exe"
-          Copy-Item build/target/release/affinity-helper.exe $stage
           Copy-Item LICENSE, README.md, build/assets/THIRD_PARTY_LICENSES.txt $stage
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/Affinity-$tag-windows-x64-portable.zip"
           Remove-Item -Recurse $stage
